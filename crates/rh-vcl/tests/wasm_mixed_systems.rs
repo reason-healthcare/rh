@@ -191,7 +191,16 @@ mod wasm_tests {
             "http://fhir.org/VCL?v1=%28http%3A%2F%2Floinc.org%29%28a%3Bb%29",
             &TranslateOptions::new(),
         );
-        let compose: serde_json::Value = serde_json::from_str(&result.data().unwrap()).unwrap();
+        assert!(
+            result.success,
+            "implicit VCL URL translation failed: {:?}",
+            result.error()
+        );
+        let data = result
+            .data()
+            .expect("successful translation returns compose JSON");
+        let compose: serde_json::Value =
+            serde_json::from_str(&data).expect("translation returns valid compose JSON");
         assert_eq!(compose["include"][0]["concept"][1]["code"], "b");
     }
 }
