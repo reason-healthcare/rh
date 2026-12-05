@@ -456,17 +456,20 @@ impl VclExplainer {
                     nesting_level: level,
                 }],
             )),
-            IncludeValueSet::SystemUri(system_uri) => {
-                let system_text = self.explain_system_uri(system_uri);
+            IncludeValueSet::SystemUri(reference) => {
+                let canonical = match &reference.version {
+                    Some(version) => format!("{}|{version}", reference.uri),
+                    None => reference.uri.clone(),
+                };
                 Ok((
-                    format!("all codes from {system_text} system"),
+                    format!("all codes from ValueSet '{canonical}'"),
                     ExpressionType::Filter {
-                        description: format!("Includes all codes from the {system_text} system"),
+                        description: format!("Includes all codes from the ValueSet '{canonical}'"),
                     },
                     vec![ComponentExplanation {
-                        component: format!("^({})", system_uri.uri),
-                        meaning: format!("All codes from {system_text} system"),
-                        component_type: "System Reference".to_string(),
+                        component: format!("^({canonical})"),
+                        meaning: format!("Reference to ValueSet '{canonical}'"),
+                        component_type: "ValueSet Reference".to_string(),
                         nesting_level: level,
                     }],
                 ))

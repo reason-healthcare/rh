@@ -8,13 +8,13 @@
 
 rh-vcl is a comprehensive parser and translator for the **ValueSet Compose Language (VCL)**, a domain-specific language for expressing ValueSet CLDs in a compact syntax suitable for use within a URL and enabling a new family of implicit ValueSet URIs that are usable across all code systems.
 
-VCL is inspired by SNOMED CT's Expression Constraint Language (ECL) and is defined in the [FHIR IG Guidance](https://build.fhir.org/ig/FHIR/ig-guidance/vcl.html).
+VCL is inspired by SNOMED CT's Expression Constraint Language (ECL) and is described in the draft [FHIR IG Guidance](https://build.fhir.org/ig/FHIR/ig-guidance/vcl.html).
 
-This crate provides complete VCL parsing with FHIR translation, enhanced explain functionality with hierarchical component visualization, and WebAssembly support for cross-platform use.
+The crate parses VCL, translates supported expressions into FHIR compose JSON, explains expressions, and supports WebAssembly. See [reference alignment](REFERENCE_ALIGNMENT.md) for the upstream comparison, migration notes, and translation limits.
 
 ## Features
 
-- **Complete VCL Grammar Support** - Parses all VCL constructs according to the official grammar
+- **VCL Expression and Implicit URL Parsing** - Reads raw VCL and percent-encoded v1 implicit ValueSet URLs
 - **Rich AST** - Detailed Abstract Syntax Tree with convenient utility methods
 - **FHIR ValueSet Translation** - Convert VCL expressions to FHIR ValueSet.compose structures
 - **Enhanced Explain Function** - Detailed operation explanations with hierarchical component visualization
@@ -57,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## VCL Language Support
 
-This parser supports all VCL language features:
+Supported syntax includes:
 
 ### Basic Expressions
 - **Wildcards**: `*` (matches all codes)
@@ -65,7 +65,7 @@ This parser supports all VCL language features:
 - **System URIs**: `(http://snomed.info/sct)123456`
 
 ### Operators
-- **Conjunction** (AND): `code1, code2, code3`
+- **Conjunction** (AND): `status=active,category<<123456`
 - **Disjunction** (OR): `code1; code2; code3`  
 - **Exclusion** (NOT): `* - inactive`
 
@@ -78,8 +78,8 @@ This parser supports all VCL language features:
 - **Of operations**: `*.category`, `{code1, code2}.property`
 
 ### Complex Expressions
-- **Nested expressions**: `(code1, code2); code3`
-- **ValueSet inclusions**: `^http://example.org/valueset`
+- **Nested expressions**: `(code1;code2) - code3`
+- **ValueSet inclusions**: `^http://example.org/valueset`, `^(http://example.org/valueset|1.0)`
 - **Filter lists**: `{status = "active", category << 123456}`
 
 ## Examples
@@ -116,10 +116,10 @@ use rh_vcl::parse_vcl;
 let expr = parse_vcl("(http://snomed.info/sct)status = \"active\", category << 123456")?;
 
 // Exclusion
-let expr = parse_vcl("* - {inactive, \"not applicable\"}")?;
+let expr = parse_vcl("* - (inactive; \"not applicable\")")?;
 
 // Nested expressions
-let expr = parse_vcl("(code1, code2); (code3, code4)")?;
+let expr = parse_vcl("(code1; code2) - (code3; code4)")?;
 
 // Of operations
 let expr = parse_vcl("*.category")?;
@@ -191,8 +191,9 @@ let translator = VclTranslator::with_default_system("http://snomed.info/sct".to_
 let vcl_expr = parse_vcl("status = \"active\", category << 123456")?;
 let fhir_compose = translator.translate(&vcl_expr)?;
 
-// Results in FHIR ValueSet.compose with multiple includes
-assert_eq!(fhir_compose.include.len(), 2);
+// One component with both filters (AND)
+assert_eq!(fhir_compose.include.len(), 1);
+assert_eq!(fhir_compose.include[0].filter.len(), 2);
 ```
 
 ### Error Handling
@@ -244,10 +245,12 @@ This crate can translate VCL expressions into FHIR ValueSet.compose structures:
 | Wildcard `*` | `include` (all codes) | `*` → `{"system": "..."}` |
 | System URI | `include.system` | `(http://snomed.info/sct)code` → `{"system": "http://snomed.info/sct"}` |
 | Property filter | `include.filter` | `status = "active"` → `{"filter": [{"property": "status", "op": "=", "value": "active"}]}` |
-| Conjunction `,` | Multiple `include` | `code1, code2` → `{"include": [{...}, {...}]}` |
+| Conjunction `,` | Intersect conditions in one component | `status=active,category<<123456` gives one include with two filters |
 | Disjunction `;` | Single `include` with multiple concepts | `code1; code2` → `{"include": [{"concept": [...]}]}` |
 | Exclusion `-` | `exclude` entry | `* - inactive` → `{"include": [...], "exclude": [...]}` |
 | ValueSet inclusion | `include.valueSet` | `^http://example.org/vs` → `{"valueSet": ["..."]}` |
+
+The translator uses the R5 operator vocabulary and does not emit the draft R6 extension for `of`. In R4, `child-of` and `descendent-leaf` are not valid filter operators. A resolver must support VCL v1 canonicals to expand generated implicit references.
 
 ### Filter Operator Mapping
 

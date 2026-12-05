@@ -2,7 +2,7 @@
 
 ## Overview
 
-The `rh vcl` command provides tools for working with VCL (ValueSet Compose Language), a concise expression language for defining FHIR `ValueSet.compose` structures. VCL expressions can be translated directly into FHIR-conformant `ValueSet.compose` JSON.
+The `rh vcl` command provides tools for working with VCL (ValueSet Compose Language), a concise expression language for defining FHIR `ValueSet.compose` structures. The CLI accepts raw VCL or a v1 implicit ValueSet URL. See the [reference alignment and limitations](../../../crates/rh-vcl/REFERENCE_ALIGNMENT.md) before expanding generated references on a terminology server.
 
 See the [VCL crate README](../../../crates/rh-vcl/README.md) and [EXAMPLES.md](../../../crates/rh-vcl/EXAMPLES.md) for the full language reference.
 
@@ -21,7 +21,7 @@ rh vcl parse [OPTIONS] <EXPRESSION>
 - `<EXPRESSION>` - VCL expression to parse
 
 **Options:**
-- `-f, --format <FORMAT>` - Output format: `pretty` (default), `json`, `debug`
+- `--display-format <FORMAT>` - Output format: `pretty` (default), `json`, `debug`
 - `-v, --verbose` - Enable verbose logging
 - `-h, --help` - Print help
 
@@ -29,10 +29,10 @@ rh vcl parse [OPTIONS] <EXPRESSION>
 
 ```bash
 # Parse a VCL expression
-rh vcl parse "http://snomed.info/sct|73211009"
+rh vcl parse "(http://snomed.info/sct)73211009"
 
 # Output as JSON
-rh vcl parse --format json "http://snomed.info/sct|73211009"
+rh --format json vcl parse "(http://snomed.info/sct)73211009"
 ```
 
 ---
@@ -50,7 +50,7 @@ rh vcl translate [OPTIONS] <EXPRESSION>
 - `<EXPRESSION>` - VCL expression to translate
 
 **Options:**
-- `-f, --format <FORMAT>` - Output format: `json` (default), `pretty`
+- `--display-format <FORMAT>` - Output format: `json` (default), `pretty`
 - `-o, --output <OUTPUT>` - Output file path (prints to stdout if not provided)
 - `-s, --default-system <DEFAULT_SYSTEM>` - Default code system URI for codes without an explicit system
 - `-v, --verbose` - Enable verbose logging
@@ -60,16 +60,22 @@ rh vcl translate [OPTIONS] <EXPRESSION>
 
 ```bash
 # Translate to FHIR ValueSet.compose JSON
-rh vcl translate "http://snomed.info/sct|73211009"
+rh vcl translate "(http://snomed.info/sct)73211009"
 
 # Write output to a file
-rh vcl translate "http://snomed.info/sct|73211009" --output compose.json
+rh vcl translate "(http://snomed.info/sct)73211009" --output compose.json
 
 # Use a default system for bare codes
 rh vcl translate "73211009" --default-system http://snomed.info/sct
 
+# Translate a versioned ValueSet reference (not a code system wildcard)
+rh vcl translate '^(http://example.org/ValueSet/example|1.0)'
+
+# Translate a percent-encoded implicit ValueSet URL
+rh vcl translate 'http://fhir.org/VCL?v1=%28http%3A%2F%2Floinc.org%29%28a%3Bb%29'
+
 # Pretty-print the output
-rh vcl translate "http://snomed.info/sct|73211009" --format pretty
+rh vcl translate "(http://snomed.info/sct)73211009" --display-format pretty
 ```
 
 ---
@@ -94,14 +100,14 @@ rh vcl explain [OPTIONS] <EXPRESSION>
 
 ```bash
 # Explain what a VCL expression means
-rh vcl explain "http://snomed.info/sct|73211009"
+rh vcl explain "(http://snomed.info/sct)73211009"
 ```
 
 ---
 
 ### `rh vcl repl`
 
-Start an interactive REPL for VCL expressions.
+The command is listed in help, but this CLI build does not enable the interactive REPL.
 
 **Usage:**
 ```bash
@@ -123,9 +129,9 @@ rh vcl repl
 
 VCL is a compact notation for FHIR `ValueSet.compose` that supports:
 
-- Single codes: `http://snomed.info/sct|73211009`
-- Code sets: `http://snomed.info/sct|(73211009 OR 44054006)`
-- Filters: `http://snomed.info/sct|concept is-a 73211009`
+- Single codes: `(http://snomed.info/sct)73211009`
+- Code sets: `(http://snomed.info/sct)(73211009;44054006)`
+- Filters: `(http://snomed.info/sct)concept<<73211009`
 - Unions and intersections of code sets
 
 See [EXAMPLES.md](../../../crates/rh-vcl/EXAMPLES.md) for a full set of examples.

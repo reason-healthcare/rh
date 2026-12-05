@@ -71,7 +71,7 @@ pub struct SystemUri {
 pub enum IncludeValueSet {
     /// Direct URI: ^http://example.org/valueset
     Uri(String),
-    /// System URI: ^(http://example.org/system)
+    /// Parenthesized ValueSet canonical: ^(http://example.org/valueset|version).
     SystemUri(SystemUri),
 }
 
