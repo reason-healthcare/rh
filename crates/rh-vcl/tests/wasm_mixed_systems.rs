@@ -20,7 +20,7 @@ mod wasm_tests {
         let result =
             translate_vcl_expression("(http://loinc.org)12345-6 ; concept <<123455", &options);
 
-        assert!(result.success());
+        assert!(result.success);
         assert!(result.error().is_none());
 
         let data = result.data().unwrap();
@@ -54,7 +54,7 @@ mod wasm_tests {
             &options,
         );
 
-        assert!(result.success());
+        assert!(result.success);
         assert!(result.error().is_none());
 
         let data = result.data().unwrap();
@@ -97,7 +97,7 @@ mod wasm_tests {
             &options,
         );
 
-        assert!(result.success());
+        assert!(result.success);
         assert!(result.error().is_none());
 
         let data = result.data().unwrap();
@@ -137,7 +137,7 @@ mod wasm_tests {
             &options,
         );
 
-        assert!(result.success());
+        assert!(result.success);
         let data = result.data().unwrap();
         let compose: serde_json::Value = serde_json::from_str(&data).unwrap();
 
@@ -162,7 +162,7 @@ mod wasm_tests {
 
         let result = translate_vcl_expression("12345-6 ; concept <<654321", &options);
 
-        assert!(result.success());
+        assert!(result.success);
         let data = result.data().unwrap();
         let compose: serde_json::Value = serde_json::from_str(&data).unwrap();
 
@@ -181,7 +181,7 @@ mod wasm_tests {
         let result =
             translate_vcl_expression("(http://loinc.org)12345-6 ; concept <<654321", &options);
 
-        assert!(!result.success());
+        assert!(!result.success);
         assert!(result.error().unwrap().contains("requires a system URI"));
     }
 
