@@ -14,15 +14,13 @@ mod wasm_tests {
     #[wasm_bindgen_test]
     fn test_mixed_systems_basic() {
         // Test the basic mixed systems case: explicit LOINC + default SNOMED
-        let options = TranslateOptions {
-            default_system: Some("http://snomed.info/sct".to_string()),
-            separate_conjunction_includes: false,
-        };
+        let mut options = TranslateOptions::new();
+        options.set_default_system(Some("http://snomed.info/sct".to_string()));
 
         let result =
             translate_vcl_expression("(http://loinc.org)12345-6 ; concept <<123455", &options);
 
-        assert!(result.success());
+        assert!(result.success);
         assert!(result.error().is_none());
 
         let data = result.data().unwrap();
@@ -48,17 +46,15 @@ mod wasm_tests {
     #[wasm_bindgen_test]
     fn test_mixed_systems_with_filters() {
         // Test the original reported case with filters
-        let options = TranslateOptions {
-            default_system: Some("http://snomed.info/sct".to_string()),
-            separate_conjunction_includes: false,
-        };
+        let mut options = TranslateOptions::new();
+        options.set_default_system(Some("http://snomed.info/sct".to_string()));
 
         let result = translate_vcl_expression(
             "(http://loinc.org)(parent^{LP46821-2,LP259418-4}) ; concept <<123455",
             &options,
         );
 
-        assert!(result.success());
+        assert!(result.success);
         assert!(result.error().is_none());
 
         let data = result.data().unwrap();
@@ -93,17 +89,15 @@ mod wasm_tests {
     fn test_mixed_systems_three_parts() {
         // Test the specific case mentioned: LOINC + SNOMED + default code
         // This matches the exact CLI test case that produces 3 includes
-        let options = TranslateOptions {
-            default_system: Some("http://snomed.info/sct".to_string()),
-            separate_conjunction_includes: false,
-        };
+        let mut options = TranslateOptions::new();
+        options.set_default_system(Some("http://snomed.info/sct".to_string()));
 
         let result = translate_vcl_expression(
             "(http://loinc.org)(parent^{LP46821-2,LP259418-4}) ; concept <<123455 ; 123",
             &options,
         );
 
-        assert!(result.success());
+        assert!(result.success);
         assert!(result.error().is_none());
 
         let data = result.data().unwrap();
@@ -135,17 +129,15 @@ mod wasm_tests {
     #[wasm_bindgen_test]
     fn test_all_explicit_systems() {
         // Test that all explicit systems work correctly (no default should be used)
-        let options = TranslateOptions {
-            default_system: Some("http://acme.org".to_string()),
-            separate_conjunction_includes: false,
-        };
+        let mut options = TranslateOptions::new();
+        options.set_default_system(Some("http://acme.org".to_string()));
 
         let result = translate_vcl_expression(
             "(http://loinc.org)12345-6 ; (http://snomed.info/sct)concept <<654321",
             &options,
         );
 
-        assert!(result.success());
+        assert!(result.success);
         let data = result.data().unwrap();
         let compose: serde_json::Value = serde_json::from_str(&data).unwrap();
 
@@ -165,14 +157,12 @@ mod wasm_tests {
     #[wasm_bindgen_test]
     fn test_all_default_systems() {
         // Test that all parts use default when no explicit systems
-        let options = TranslateOptions {
-            default_system: Some("http://acme.org".to_string()),
-            separate_conjunction_includes: false,
-        };
+        let mut options = TranslateOptions::new();
+        options.set_default_system(Some("http://acme.org".to_string()));
 
         let result = translate_vcl_expression("12345-6 ; concept <<654321", &options);
 
-        assert!(result.success());
+        assert!(result.success);
         let data = result.data().unwrap();
         let compose: serde_json::Value = serde_json::from_str(&data).unwrap();
 
@@ -187,25 +177,30 @@ mod wasm_tests {
     #[wasm_bindgen_test]
     fn test_no_default_system() {
         // Test behavior when no default system is provided
-        let options = TranslateOptions {
-            default_system: None,
-            separate_conjunction_includes: false,
-        };
-
+        let options = TranslateOptions::new();
         let result =
             translate_vcl_expression("(http://loinc.org)12345-6 ; concept <<654321", &options);
 
-        assert!(result.success());
-        let data = result.data().unwrap();
-        let compose: serde_json::Value = serde_json::from_str(&data).unwrap();
+        assert!(!result.success);
+        assert!(result.error().unwrap().contains("requires a system URI"));
+    }
 
-        let includes = compose["include"].as_array().unwrap();
-        assert_eq!(includes.len(), 2);
-
-        // First should have LOINC system
-        assert_eq!(includes[0]["system"], "http://loinc.org");
-
-        // Second should have empty/null system since no default provided
-        assert!(includes[1]["system"].is_null() || includes[1]["system"] == "");
+    #[wasm_bindgen_test]
+    fn test_implicit_url_translation() {
+        let result = translate_vcl_expression(
+            "http://fhir.org/VCL?v1=%28http%3A%2F%2Floinc.org%29%28a%3Bb%29",
+            &TranslateOptions::new(),
+        );
+        assert!(
+            result.success,
+            "implicit VCL URL translation failed: {:?}",
+            result.error()
+        );
+        let data = result
+            .data()
+            .expect("successful translation returns compose JSON");
+        let compose: serde_json::Value =
+            serde_json::from_str(&data).expect("translation returns valid compose JSON");
+        assert_eq!(compose["include"][0]["concept"][1]["code"], "b");
     }
 }

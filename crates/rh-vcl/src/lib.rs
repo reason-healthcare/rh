@@ -31,7 +31,7 @@ pub use ast::{Code, Filter, Operation, SimpleExpression, VclExpression};
 pub use error::VclError;
 pub use explainer::{ComponentExplanation, ExplanationResult, ExpressionType, VclExplainer};
 pub use fhir::{ValueSetCompose, ValueSetFilter, ValueSetInclude};
-pub use parser::parse_vcl;
+pub use parser::{decode_implicit_vcl_url, parse_vcl};
 pub use translator::{translate_vcl_string_to_fhir, translate_vcl_to_fhir, VclTranslator};
 
 /// Re-export commonly used types

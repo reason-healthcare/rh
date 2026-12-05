@@ -17,7 +17,7 @@ pub struct VclTranslator {
     /// Default version to use when none is specified and default system is used
     pub default_version: Option<String>,
 
-    /// Whether to create separate includes for conjunctions (true) or combine them (false)
+    /// Legacy mode: render conjunction terms as separate includes (union), not an intersection.
     pub separate_conjunction_includes: bool,
 }
 
@@ -63,741 +63,478 @@ impl VclTranslator {
         self
     }
 
-    /// Translate a VCL expression into a FHIR ValueSet compose structure
+    /// Translate a VCL expression into a FHIR ValueSet compose structure.
     pub fn translate(&self, vcl_expr: &VclExpression) -> VclResult<ValueSetCompose> {
-        // First, validate that the expression can be translated to FHIR compose
-        self.is_expression_translatable(&vcl_expr.expr)?;
-
-        let mut compose = ValueSetCompose::new();
-        self.translate_expression(&vcl_expr.expr, &mut compose)?;
-        Ok(compose)
+        self.translate_root(&vcl_expr.expr, self.default_scope())
     }
 
-    /// Translate an expression into the compose structure
-    fn translate_expression(
+    fn default_scope(&self) -> (Option<&str>, Option<&str>) {
+        (
+            self.default_system.as_deref(),
+            self.default_version.as_deref(),
+        )
+    }
+
+    fn translate_root(&self, expr: &Expression, scope: Scope<'_>) -> VclResult<ValueSetCompose> {
+        match &expr.operation {
+            Some(Operation::Exclusion(excluded)) => Ok(ValueSetCompose {
+                include: self.translate_part(&expr.sub_expr, scope)?,
+                exclude: self.translate_part(excluded, scope)?,
+                ..ValueSetCompose::new()
+            }),
+            None => {
+                if let SubExpressionContent::Nested(inner) = &expr.sub_expr.content {
+                    return self.translate_root(inner, part_scope(&expr.sub_expr, scope));
+                }
+                Ok(ValueSetCompose {
+                    include: self.translate_part(&expr.sub_expr, scope)?,
+                    ..ValueSetCompose::new()
+                })
+            }
+            _ => Ok(ValueSetCompose {
+                include: self.translate_union_or_intersection(expr, scope)?,
+                ..ValueSetCompose::new()
+            }),
+        }
+    }
+
+    fn translate_union_or_intersection(
         &self,
         expr: &Expression,
-        compose: &mut ValueSetCompose,
-    ) -> VclResult<()> {
-        // First translate the main sub-expression
-        let main_include = self.translate_sub_expression(&expr.sub_expr)?;
-
+        scope: Scope<'_>,
+    ) -> VclResult<Vec<ValueSetInclude>> {
+        let mut includes = self.translate_part(&expr.sub_expr, scope)?;
         match &expr.operation {
-            None => {
-                // Simple expression - just add the include
-                if let Some(include) = main_include {
-                    compose.add_include(include);
+            Some(Operation::Disjunction(parts)) => {
+                for part in parts {
+                    for include in self.translate_part(part, scope)? {
+                        union_include(&mut includes, include);
+                    }
                 }
             }
-            Some(Operation::Conjunction(sub_exprs)) => {
-                // Conjunction: behavior depends on separate_conjunction_includes flag
+            Some(Operation::Conjunction(parts)) => {
+                // Reference-suite convention: an unqualified, *simple* term in an
+                // intersection can use the first term's system when there is no enclosing scope.
+                // Never leak that scope across a union or into a sibling group.
+                let scope_for = |part: &SubExpression| {
+                    if scope.0.is_none() && matches!(part.content, SubExpressionContent::Simple(_))
+                    {
+                        part_scope(&expr.sub_expr, scope)
+                    } else {
+                        scope
+                    }
+                };
+
                 if self.separate_conjunction_includes {
-                    // Create separate includes for each expression
-                    if let Some(include) = main_include {
-                        compose.add_include(include);
-                    }
-
-                    for sub_expr in sub_exprs {
-                        if let Some(include) = self.translate_sub_expression(sub_expr)? {
-                            compose.add_include(include);
-                        }
+                    // Explicit compatibility option for clients using the historical
+                    // union-by-includes behavior. The default is an intersection.
+                    for part in parts {
+                        includes.extend(self.translate_part(part, scope_for(part))?);
                     }
                 } else {
-                    // Combine all expressions into concepts of a single include (like disjunction)
-                    let (system, version) =
-                        self.get_system_and_version_from_sub_expr(&expr.sub_expr);
-                    let default_system =
-                        system.unwrap_or_else(|| self.default_system.clone().unwrap_or_default());
-                    let default_version = version.or_else(|| self.default_version.clone());
-                    let mut combined_include =
-                        ValueSetInclude::new_system_with_version(default_system, default_version);
-
-                    // Add main expression concepts
-                    if let Some(main_include) = main_include {
-                        self.merge_include_into(&main_include, &mut combined_include)?;
-                    }
-
-                    // Add all conjunction concepts
-                    for sub_expr in sub_exprs {
-                        if let Some(include) = self.translate_sub_expression(sub_expr)? {
-                            self.merge_include_into(&include, &mut combined_include)?;
-                        }
-                    }
-
-                    compose.add_include(combined_include);
-                }
-            }
-            Some(Operation::Disjunction(sub_exprs)) => {
-                // Disjunction: Check if we should combine (concepts) or separate (filters)
-
-                // First, translate all sub-expressions
-                let sub_includes: Vec<ValueSetInclude> = sub_exprs
-                    .iter()
-                    .filter_map(|sub_expr| self.translate_sub_expression(sub_expr).ok().flatten())
-                    .collect();
-
-                if self.should_combine_disjunction_includes(&main_include, &sub_includes) {
-                    // Combine all expressions into concepts of a single include (concept-only case)
-                    let (system, version) =
-                        self.get_system_and_version_from_sub_expr(&expr.sub_expr);
-                    let default_system =
-                        system.unwrap_or_else(|| self.default_system.clone().unwrap_or_default());
-                    let default_version = version.or_else(|| self.default_version.clone());
-                    let mut combined_include =
-                        ValueSetInclude::new_system_with_version(default_system, default_version);
-
-                    // Add main expression concepts
-                    if let Some(main_include) = main_include {
-                        self.merge_include_into(&main_include, &mut combined_include)?;
-                    }
-
-                    // Add all disjunction concepts
-                    for include in sub_includes {
-                        self.merge_include_into(&include, &mut combined_include)?;
-                    }
-
-                    if !combined_include.concept.is_empty() || !combined_include.filter.is_empty() {
-                        compose.add_include(combined_include);
-                    }
-                } else {
-                    // Create separate includes for filter-based expressions (true OR logic)
-                    if let Some(include) = main_include {
-                        compose.add_include(include);
-                    }
-
-                    for include in sub_includes {
-                        compose.add_include(include);
-                    }
-                }
-            }
-            Some(Operation::Exclusion(excluded_expr)) => {
-                // Exclusion: Main expression as include, excluded as exclude
-                if let Some(include) = main_include {
-                    compose.add_include(include);
-                }
-
-                if let Some(exclude) = self.translate_sub_expression(excluded_expr)? {
-                    compose.add_exclude(exclude);
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Translate a sub-expression into a ValueSet include
-    fn translate_sub_expression(
-        &self,
-        sub_expr: &SubExpression,
-    ) -> VclResult<Option<ValueSetInclude>> {
-        let (system, version) = self.get_system_and_version_from_sub_expr(sub_expr);
-
-        match &sub_expr.content {
-            SubExpressionContent::Simple(simple_expr) => {
-                self.translate_simple_expression(simple_expr, system, version)
-            }
-            SubExpressionContent::Nested(nested_expr) => {
-                // For nested expressions, create a new compose and merge results
-                let mut nested_compose = ValueSetCompose::new();
-
-                // If the parent sub-expression has a system URI, create a temporary translator
-                // with that system as the default for the nested expression
-                if let (Some(inherited_system), inherited_version) = (system, version) {
-                    let nested_translator = VclTranslator::with_default_system_and_version(
-                        inherited_system,
-                        inherited_version,
-                    );
-                    nested_translator.translate_expression(nested_expr, &mut nested_compose)?;
-                } else {
-                    self.translate_expression(nested_expr, &mut nested_compose)?;
-                }
-
-                // If all includes have the same system, merge their filters into one include
-                if nested_compose.include.len() > 1 {
-                    let first_system = nested_compose.include[0].system.clone();
-                    let first_version = nested_compose.include[0].version.clone();
-                    let all_same_system = nested_compose
-                        .include
-                        .iter()
-                        .all(|inc| inc.system == first_system && inc.version == first_version);
-
-                    if all_same_system
-                        && nested_compose
-                            .include
-                            .iter()
-                            .all(|inc| !inc.filter.is_empty())
-                    {
-                        // Merge all filters into a single include
-                        let mut merged_include = ValueSetInclude::new_system_with_version(
-                            first_system.unwrap_or_default(),
-                            first_version,
-                        );
-
-                        for include in nested_compose.include {
-                            for filter in include.filter {
-                                merged_include.add_filter(filter.property, filter.op, filter.value);
-                            }
-                            // Also merge concepts if any
-                            for concept in include.concept {
-                                merged_include.add_concept(concept.code, concept.display);
-                            }
-                        }
-
-                        Ok(Some(merged_include))
+                    let mut result = if includes.len() == 1 {
+                        includes.remove(0)
                     } else {
-                        // Different systems or mixed content - take first include
-                        if let Some(first_include) = nested_compose.include.into_iter().next() {
-                            Ok(Some(first_include))
-                        } else {
-                            Ok(None)
-                        }
-                    }
-                } else {
-                    // Single or no includes - return as is
-                    if let Some(first_include) = nested_compose.include.into_iter().next() {
-                        Ok(Some(first_include))
-                    } else {
-                        Ok(None)
-                    }
-                }
-            }
-        }
-    }
-
-    /// Translate a simple expression into a ValueSet include
-    fn translate_simple_expression(
-        &self,
-        simple_expr: &SimpleExpression,
-        system: Option<String>,
-        version: Option<String>,
-    ) -> VclResult<Option<ValueSetInclude>> {
-        let use_default_system = system.is_none();
-        let system_uri = system.or_else(|| self.default_system.clone());
-        let version_to_use = version.or_else(|| {
-            // Only use default version if we're using the default system
-            if use_default_system && self.default_system.is_some() {
-                self.default_version.clone()
-            } else {
-                None
-            }
-        });
-
-        match simple_expr {
-            SimpleExpression::Wildcard => {
-                // Wildcard - include all from system
-                if let Some(sys) = system_uri {
-                    let include = ValueSetInclude::new_system_with_version(sys, version_to_use);
-                    // Add a filter that matches everything (no specific filter needed for wildcard)
-                    Ok(Some(include))
-                } else {
-                    Err(VclError::parse_error(
-                        "Wildcard requires a system URI",
-                        0,
-                        "",
-                    ))
-                }
-            }
-            SimpleExpression::Code(code) => {
-                // Simple code
-                if let Some(sys) = system_uri {
-                    let mut include =
-                        ValueSetInclude::new_system_with_version(sys, version_to_use.clone());
-                    include.add_concept(code.value().to_string(), None);
-                    Ok(Some(include))
-                } else {
-                    Err(VclError::parse_error("Code requires a system URI", 0, ""))
-                }
-            }
-            SimpleExpression::Filter(filter) => {
-                // Filter expression
-                self.translate_filter(filter, system_uri, version_to_use)
-            }
-            SimpleExpression::FilterList(filters) => {
-                // Filter list - translate as multiple filters on the same system
-                self.translate_filter_list(filters, system_uri, version_to_use)
-            }
-            SimpleExpression::IncludeValueSet(include_vs) => {
-                // Include ValueSet
-                match include_vs {
-                    IncludeValueSet::Uri(uri) => {
-                        Ok(Some(ValueSetInclude::new_valueset(uri.clone())))
-                    }
-                    IncludeValueSet::SystemUri(system_uri) => {
-                        Ok(Some(ValueSetInclude::new_system_with_version(
-                            system_uri.uri.clone(),
-                            system_uri.version.clone(),
-                        )))
-                    }
-                }
-            }
-        }
-    }
-
-    /// Translate a filter into a ValueSet include
-    fn translate_filter(
-        &self,
-        filter: &Filter,
-        system: Option<String>,
-        version: Option<String>,
-    ) -> VclResult<Option<ValueSetInclude>> {
-        let use_default_system = system.is_none();
-        let system_uri = system
-            .or_else(|| self.default_system.clone())
-            .ok_or_else(|| VclError::parse_error("Filter requires a system URI", 0, ""))?;
-
-        let version_to_use = version.or_else(|| {
-            // Only use default version if we're using the default system
-            if use_default_system && self.default_system.is_some() {
-                self.default_version.clone()
-            } else {
-                None
-            }
-        });
-
-        let mut include = ValueSetInclude::new_system_with_version(system_uri, version_to_use);
-
-        match filter {
-            Filter::PropertyFilter {
-                property,
-                operator,
-                value,
-            } => {
-                // Check if this is a complex nested filter structure
-                // Look for patterns like prop1^{prop2^{...}}
-                if matches!(operator, ast::FilterOperator::In) {
-                    if let FilterValue::FilterList(filters) = value {
-                        if filters.len() == 1 {
-                            if let Filter::PropertyFilter {
-                                operator: inner_op,
-                                value: inner_value,
-                                ..
-                            } = &filters[0]
-                            {
-                                // Check if inner filter is also using In operator with FilterList
-                                if matches!(inner_op, ast::FilterOperator::In) {
-                                    if let FilterValue::FilterList(_) = inner_value {
-                                        return Err(VclError::parse_error(
-                                            "Complex nested filters are not yet implemented",
-                                            0,
-                                            "Deeply nested filter structures like 'prop1^{prop2^{prop3=value}}' are not currently supported"
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Fallback to original single filter transformation logic
-                let (final_op, final_value) = if matches!(operator, ast::FilterOperator::In) {
-                    if let FilterValue::FilterList(filters) = value {
-                        if filters.len() == 1 {
-                            if let Filter::PropertyFilter {
-                                property: _,
-                                operator: inner_op,
-                                value: inner_value,
-                            } = &filters[0]
-                            {
-                                // Transform the operator: use the inner operator instead of In
-                                let transformed_op = self.map_filter_operator(inner_op)?;
-                                let transformed_value = self.map_filter_value(inner_value)?;
-                                (transformed_op, transformed_value)
-                            } else {
-                                // Other filter types, fall back to original behavior
-                                let fhir_op = self.map_filter_operator(operator)?;
-                                let filter_value = self.map_filter_value(value)?;
-                                (fhir_op, filter_value)
-                            }
-                        } else {
-                            // Multiple filters, fall back to original behavior
-                            let fhir_op = self.map_filter_operator(operator)?;
-                            let filter_value = self.map_filter_value(value)?;
-                            (fhir_op, filter_value)
-                        }
-                    } else {
-                        // Not a FilterList, normal processing
-                        let fhir_op = self.map_filter_operator(operator)?;
-                        let filter_value = self.map_filter_value(value)?;
-                        (fhir_op, filter_value)
-                    }
-                } else {
-                    // Not an In operator, normal processing
-                    let fhir_op = self.map_filter_operator(operator)?;
-                    let filter_value = self.map_filter_value(value)?;
-                    (fhir_op, filter_value)
-                };
-
-                include.add_filter(property.value().to_string(), final_op, final_value);
-            }
-            Filter::OfOperation { source, property } => {
-                // "Of" operations - choose operator based on source type
-                let fhir_op = match source {
-                    OfSource::CodeList(_) => fhir::FilterOperator::In, // Use "in" for code lists
-                    _ => fhir::FilterOperator::Equal, // Default to equality for single codes, URIs, etc.
-                };
-                let source_value = self.map_of_source_to_value(source)?;
-                include.add_filter(property.value().to_string(), fhir_op, source_value);
-            }
-        }
-
-        Ok(Some(include))
-    }
-
-    /// Translate a list of filters into a ValueSet include
-    fn translate_filter_list(
-        &self,
-        filters: &[Filter],
-        system: Option<String>,
-        version: Option<String>,
-    ) -> VclResult<Option<ValueSetInclude>> {
-        let use_default_system = system.is_none();
-        let system_uri = system
-            .or_else(|| self.default_system.clone())
-            .ok_or_else(|| VclError::parse_error("Filter list requires a system URI", 0, ""))?;
-
-        let version_to_use = version.or_else(|| {
-            // Only use default version if we're using the default system
-            if use_default_system && self.default_system.is_some() {
-                self.default_version.clone()
-            } else {
-                None
-            }
-        });
-
-        let mut include = ValueSetInclude::new_system_with_version(system_uri, version_to_use);
-
-        // Add all filters to the same include
-        for filter in filters {
-            match filter {
-                Filter::PropertyFilter {
-                    property,
-                    operator,
-                    value,
-                } => {
-                    // Special handling for In operator with FilterList (same as in translate_filter)
-                    let (final_op, final_value) = if matches!(operator, ast::FilterOperator::In) {
-                        if let FilterValue::FilterList(filters) = value {
-                            if filters.len() == 1 {
-                                if let Filter::PropertyFilter {
-                                    property: _,
-                                    operator: inner_op,
-                                    value: inner_value,
-                                } = &filters[0]
-                                {
-                                    let transformed_op = self.map_filter_operator(inner_op)?;
-                                    let transformed_value = self.map_filter_value(inner_value)?;
-                                    (transformed_op, transformed_value)
-                                } else {
-                                    let fhir_op = self.map_filter_operator(operator)?;
-                                    let filter_value = self.map_filter_value(value)?;
-                                    (fhir_op, filter_value)
-                                }
-                            } else {
-                                let fhir_op = self.map_filter_operator(operator)?;
-                                let filter_value = self.map_filter_value(value)?;
-                                (fhir_op, filter_value)
-                            }
-                        } else {
-                            let fhir_op = self.map_filter_operator(operator)?;
-                            let filter_value = self.map_filter_value(value)?;
-                            (fhir_op, filter_value)
-                        }
-                    } else {
-                        let fhir_op = self.map_filter_operator(operator)?;
-                        let filter_value = self.map_filter_value(value)?;
-                        (fhir_op, filter_value)
+                        implicit_part(&expr.sub_expr, scope)?
                     };
-
-                    include.add_filter(property.value().to_string(), final_op, final_value);
-                }
-                Filter::OfOperation { source, property } => {
-                    // "Of" operations in filter lists - for now, create a filter based on the property
-                    let fhir_op = match source {
-                        OfSource::CodeList(_) => fhir::FilterOperator::In,
-                        _ => fhir::FilterOperator::Equal,
-                    };
-                    let source_value = self.map_of_source_to_value(source)?;
-                    include.add_filter(property.value().to_string(), fhir_op, source_value);
+                    for part in parts {
+                        let part_scope = scope_for(part);
+                        let mut operands = self.translate_part(part, part_scope)?;
+                        if operands.len() == 1 && intersect_include(&mut result, &operands[0])? {
+                            continue;
+                        }
+                        // A single component cannot express this operand directly.
+                        // Reference only that operand; no URL points back to the
+                        // whole intersection that produced it.
+                        let fallback = if operands.len() == 1
+                            && operands[0].system.is_none()
+                            && operands[0].value_set.len() == 1
+                        {
+                            operands.remove(0)
+                        } else {
+                            implicit_part(part, part_scope)?
+                        };
+                        for reference in fallback.value_set {
+                            push_unique(&mut result.value_set, reference);
+                        }
+                    }
+                    includes = vec![result];
                 }
             }
+            _ => unreachable!("only conjunction and disjunction have multiple operands"),
         }
-
-        Ok(Some(include))
+        Ok(includes)
     }
 
-    /// Convert a filter to a string representation (for nested filter lists)
-    fn filter_to_string(&self, filter: &Filter) -> VclResult<String> {
-        match filter {
-            Filter::PropertyFilter {
-                property,
-                operator,
-                value,
-            } => {
-                let op_str = match operator {
-                    ast::FilterOperator::Equals => "=",
-                    ast::FilterOperator::IsA => "<<",
-                    ast::FilterOperator::IsNotA => "~<<",
-                    ast::FilterOperator::DescendantOf => "<",
-                    ast::FilterOperator::Regex => "/",
-                    ast::FilterOperator::In => "^",
-                    ast::FilterOperator::NotIn => "~^",
-                    ast::FilterOperator::Generalizes => ">>",
-                    ast::FilterOperator::ChildOf => "<!",
-                    ast::FilterOperator::DescendantLeaf => "!!<",
-                    ast::FilterOperator::Exists => "?",
-                };
-                let value_str = match value {
-                    FilterValue::Code(code) => code.value().to_string(),
-                    FilterValue::String(s) => format!("\"{s}\""),
-                    FilterValue::CodeList(codes) => {
-                        let code_strs: Vec<String> =
-                            codes.iter().map(|c| c.value().to_string()).collect();
-                        let joined = code_strs.join(",");
-                        format!("{{{joined}}}")
-                    }
-                    FilterValue::Uri(uri) => uri.clone(),
-                    FilterValue::FilterList(_) => {
-                        // For deeply nested filter lists, just use a placeholder
-                        "{...}".to_string()
-                    }
-                };
-                let prop_value = property.value();
-                Ok(format!("{prop_value}{op_str}:{value_str}"))
+    fn translate_part(
+        &self,
+        part: &SubExpression,
+        inherited: Scope<'_>,
+    ) -> VclResult<Vec<ValueSetInclude>> {
+        let scope = part_scope(part, inherited);
+        match &part.content {
+            SubExpressionContent::Nested(inner) => {
+                let mut compose = self.translate_root(inner, scope)?;
+                if compose.exclude.is_empty() {
+                    Ok(std::mem::take(&mut compose.include))
+                } else {
+                    Ok(vec![implicit_part(part, inherited)?])
+                }
             }
-            Filter::OfOperation { source, property } => {
-                let source_str = match source {
-                    OfSource::Code(code) => code.value().to_string(),
-                    OfSource::CodeList(codes) => {
-                        let code_strs: Vec<String> =
-                            codes.iter().map(|c| c.value().to_string()).collect();
-                        let joined = code_strs.join(",");
-                        format!("{{{joined}}}")
-                    }
-                    OfSource::Wildcard => "*".to_string(),
-                    OfSource::Uri(uri) => uri.clone(),
-                    OfSource::FilterList(_) => "{...}".to_string(),
-                };
-                let prop_value = property.value();
-                Ok(format!("{source_str}.{prop_value}"))
-            }
+            SubExpressionContent::Simple(simple) => Ok(vec![translate_simple(simple, scope)?]),
         }
     }
+}
 
-    /// Map VCL filter operator to FHIR filter operator
-    fn map_filter_operator(&self, vcl_op: &ast::FilterOperator) -> VclResult<fhir::FilterOperator> {
-        let fhir_op = match vcl_op {
-            ast::FilterOperator::Equals => fhir::FilterOperator::Equal,
-            ast::FilterOperator::IsA => fhir::FilterOperator::IsA,
-            ast::FilterOperator::IsNotA => fhir::FilterOperator::IsNotA,
-            ast::FilterOperator::DescendantOf => fhir::FilterOperator::DescendentOf,
-            ast::FilterOperator::Regex => fhir::FilterOperator::Regex,
-            ast::FilterOperator::In => fhir::FilterOperator::In,
-            ast::FilterOperator::NotIn => fhir::FilterOperator::NotIn,
-            ast::FilterOperator::Generalizes => fhir::FilterOperator::Generalizes,
-            ast::FilterOperator::ChildOf => fhir::FilterOperator::ChildOf,
-            ast::FilterOperator::DescendantLeaf => fhir::FilterOperator::DescendentLeaf,
-            ast::FilterOperator::Exists => fhir::FilterOperator::Exists,
+type Scope<'a> = (Option<&'a str>, Option<&'a str>);
+
+fn part_scope<'a>(part: &'a SubExpression, scope: Scope<'a>) -> Scope<'a> {
+    part.system_uri.as_ref().map_or(scope, |system| {
+        (Some(system.uri.as_str()), system.version.as_deref())
+    })
+}
+
+fn translate_simple(simple: &SimpleExpression, scope: Scope<'_>) -> VclResult<ValueSetInclude> {
+    if let SimpleExpression::IncludeValueSet(reference) = simple {
+        let canonical = match reference {
+            IncludeValueSet::Uri(uri) => uri.clone(),
+            IncludeValueSet::SystemUri(system) => canonical(&system.uri, system.version.as_deref()),
         };
-        Ok(fhir_op)
+        let mut include = ValueSetInclude::new_valueset(canonical);
+        include.system = scope.0.map(str::to_owned);
+        include.version = scope.1.map(str::to_owned);
+        return Ok(include);
     }
 
-    /// Map VCL filter value to string
-    fn map_filter_value(&self, value: &FilterValue) -> VclResult<String> {
-        match value {
-            FilterValue::Code(code) => Ok(code.value().to_string()),
-            FilterValue::String(s) => Ok(s.clone()),
-            FilterValue::CodeList(codes) => {
-                // Join codes with comma for list values
-                let code_strs: Vec<String> = codes.iter().map(|c| c.value().to_string()).collect();
-                Ok(code_strs.join(","))
+    let (system, version) = scope;
+    let system = system
+        .ok_or_else(|| translation_error("Code, filter, or wildcard requires a system URI"))?;
+    let mut include =
+        ValueSetInclude::new_system_with_version(system.to_owned(), version.map(str::to_owned));
+    match simple {
+        SimpleExpression::Wildcard => {}
+        SimpleExpression::Code(code) => include.add_concept(code.value().to_owned(), None),
+        SimpleExpression::Filter(filter) => add_filter(&mut include, filter, system, version)?,
+        SimpleExpression::FilterList(filters) => {
+            for filter in filters {
+                add_filter(&mut include, filter, system, version)?;
             }
-            FilterValue::Uri(uri) => Ok(uri.clone()),
-            FilterValue::FilterList(filters) => {
-                // Handle special case: single filter like {concept<<1151133}
-                // This represents a set defined by the filter, so we extract the value
-                if filters.len() == 1 {
-                    if let Filter::PropertyFilter {
-                        property: _,
-                        operator: _,
-                        value,
-                    } = &filters[0]
-                    {
-                        // For {concept<<value}, we want to use the value directly
-                        // The operator transformation is handled separately in the calling context
-                        return self.map_filter_value(value);
-                    }
-                }
+        }
+        SimpleExpression::IncludeValueSet(_) => unreachable!("handled above"),
+    }
+    Ok(include)
+}
 
-                // For multiple filters or complex cases, convert to string representation
-                let filter_strs: Result<Vec<String>, _> =
-                    filters.iter().map(|f| self.filter_to_string(f)).collect();
-                match filter_strs {
-                    Ok(strs) => {
-                        let joined = strs.join(" AND ");
-                        Ok(format!("({joined})"))
-                    }
-                    Err(e) => Err(e),
-                }
+fn add_filter(
+    include: &mut ValueSetInclude,
+    filter: &Filter,
+    system: &str,
+    version: Option<&str>,
+) -> VclResult<()> {
+    let Filter::PropertyFilter {
+        property,
+        operator,
+        value,
+    } = filter
+    else {
+        return Err(translation_error(
+            "Of operations represent value sets and require the R6 operator extension, which this compose profile does not emit",
+        ));
+    };
+    let mapped = match operator {
+        ast::FilterOperator::Equals => fhir::FilterOperator::Equal,
+        ast::FilterOperator::IsA => fhir::FilterOperator::IsA,
+        ast::FilterOperator::IsNotA => fhir::FilterOperator::IsNotA,
+        ast::FilterOperator::DescendantOf => fhir::FilterOperator::DescendentOf,
+        ast::FilterOperator::Regex => fhir::FilterOperator::Regex,
+        ast::FilterOperator::In => fhir::FilterOperator::In,
+        ast::FilterOperator::NotIn => fhir::FilterOperator::NotIn,
+        ast::FilterOperator::Generalizes => fhir::FilterOperator::Generalizes,
+        ast::FilterOperator::ChildOf => fhir::FilterOperator::ChildOf,
+        ast::FilterOperator::DescendantLeaf => fhir::FilterOperator::DescendentLeaf,
+        ast::FilterOperator::Exists => fhir::FilterOperator::Exists,
+    };
+    let value = match value {
+        FilterValue::Code(code) => code.value().to_owned(),
+        FilterValue::String(value) | FilterValue::Uri(value) => value.clone(),
+        FilterValue::CodeList(codes) => {
+            if codes.iter().any(|code| code.value().contains(',')) {
+                return Err(translation_error(
+                    "Comma inside a list member cannot be represented in a FHIR filter value",
+                ));
+            }
+            codes.iter().map(Code::value).collect::<Vec<_>>().join(",")
+        }
+        FilterValue::FilterList(filters) => {
+            let expression = format!(
+                "({})({})",
+                canonical(system, version),
+                render_filters(filters)?
+            );
+            checked_implicit_url(&expression)?
+        }
+    };
+    include.add_filter(property.value().to_owned(), mapped, value);
+    Ok(())
+}
+
+fn union_include(includes: &mut Vec<ValueSetInclude>, operand: ValueSetInclude) {
+    let concepts_only = |include: &ValueSetInclude| {
+        !include.concept.is_empty() && include.filter.is_empty() && include.value_set.is_empty()
+    };
+    if concepts_only(&operand) {
+        if let Some(target) = includes.iter_mut().find(|target| {
+            concepts_only(target)
+                && target.system == operand.system
+                && target.version == operand.version
+        }) {
+            for concept in operand.concept {
+                push_unique(&mut target.concept, concept);
+            }
+            return;
+        }
+    }
+    push_unique(includes, operand);
+}
+
+/// Intersect directly when the compose component can preserve the operand's meaning.
+/// An incompatible operand is represented independently by the caller.
+fn intersect_include(target: &mut ValueSetInclude, operand: &ValueSetInclude) -> VclResult<bool> {
+    if target.system.is_some()
+        && operand.system.is_some()
+        && (target.system != operand.system || target.version != operand.version)
+    {
+        return Ok(false);
+    }
+    let concepts = match (target.concept.is_empty(), operand.concept.is_empty()) {
+        (true, _) => operand.concept.clone(),
+        (false, true) => target.concept.clone(),
+        (false, false) => {
+            let common: Vec<_> = target
+                .concept
+                .iter()
+                .filter(|concept| operand.concept.contains(concept))
+                .cloned()
+                .collect();
+            if common.is_empty() {
+                return Ok(false);
+            }
+            common
+        }
+    };
+    if target.system.is_none() {
+        target.system.clone_from(&operand.system);
+        target.version.clone_from(&operand.version);
+    }
+    target.concept = concepts;
+    for filter in &operand.filter {
+        push_unique(&mut target.filter, filter.clone());
+    }
+    for reference in &operand.value_set {
+        push_unique(&mut target.value_set, reference.clone());
+    }
+    // R4/R5 vsd-3 prohibits both concept and filter in one component. Keep
+    // the filter and reference the exact (system-scoped) concept set instead.
+    if !target.concept.is_empty() && !target.filter.is_empty() {
+        let system = target
+            .system
+            .as_deref()
+            .ok_or_else(|| translation_error("Concept set requires a system URI"))?;
+        let codes = target
+            .concept
+            .iter()
+            .map(|c| render_code(&c.code))
+            .collect::<Vec<_>>()
+            .join(";");
+        let expression = format!(
+            "({})({codes})",
+            canonical(system, target.version.as_deref())
+        );
+        push_unique(&mut target.value_set, checked_implicit_url(&expression)?);
+        target.concept.clear();
+    }
+    Ok(true)
+}
+
+fn push_unique<T: PartialEq>(values: &mut Vec<T>, value: T) {
+    if !values.contains(&value) {
+        values.push(value);
+    }
+}
+
+fn translation_error(message: &str) -> VclError {
+    VclError::TranslationError {
+        message: message.to_owned(),
+    }
+}
+
+fn canonical(uri: &str, version: Option<&str>) -> String {
+    version.map_or_else(|| uri.to_owned(), |version| format!("{uri}|{version}"))
+}
+
+fn render_code(code: &str) -> String {
+    let mut bytes = code.bytes();
+    if bytes
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        code.to_owned()
+    } else {
+        render_quoted(code)
+    }
+}
+
+fn render_quoted(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn render_filters(filters: &[Filter]) -> VclResult<String> {
+    filters
+        .iter()
+        .map(render_filter)
+        .collect::<VclResult<Vec<_>>>()
+        .map(|v| v.join(","))
+}
+
+fn render_filter(filter: &Filter) -> VclResult<String> {
+    let Filter::PropertyFilter {
+        property,
+        operator,
+        value,
+    } = filter
+    else {
+        return Err(translation_error(
+            "Nested of operations require the R6 operator extension",
+        ));
+    };
+    let op = match operator {
+        ast::FilterOperator::Equals => "=",
+        ast::FilterOperator::IsA => "<<",
+        ast::FilterOperator::IsNotA => "~<<",
+        ast::FilterOperator::DescendantOf => "<",
+        ast::FilterOperator::Regex => "/",
+        ast::FilterOperator::In => "^",
+        ast::FilterOperator::NotIn => "~^",
+        ast::FilterOperator::Generalizes => ">>",
+        ast::FilterOperator::ChildOf => "<!",
+        ast::FilterOperator::DescendantLeaf => "!!<",
+        ast::FilterOperator::Exists => "?",
+    };
+    let value = match value {
+        FilterValue::Code(code) => render_code(code.value()),
+        FilterValue::String(value) => render_quoted(value),
+        FilterValue::Uri(value) => value.clone(),
+        FilterValue::CodeList(codes) => format!(
+            "{{{}}}",
+            codes
+                .iter()
+                .map(|c| render_code(c.value()))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        FilterValue::FilterList(filters) => format!("{{{}}}", render_filters(filters)?),
+    };
+    Ok(format!("{}{op}{value}", render_code(property.value())))
+}
+
+fn render_part(part: &SubExpression) -> VclResult<String> {
+    let mut rendered = match &part.system_uri {
+        Some(system) => format!("({})", canonical(&system.uri, system.version.as_deref())),
+        None => String::new(),
+    };
+    let expression = match &part.content {
+        SubExpressionContent::Nested(nested) if nested.operation.is_none() => {
+            render_part(&nested.sub_expr)?
+        }
+        SubExpressionContent::Nested(nested) => format!("({})", render_expression(nested)?),
+        SubExpressionContent::Simple(simple) => match simple {
+            SimpleExpression::Wildcard => "*".to_owned(),
+            SimpleExpression::Code(code) => render_code(code.value()),
+            SimpleExpression::Filter(filter) => render_filter(filter)?,
+            SimpleExpression::FilterList(filters) => format!("{{{}}}", render_filters(filters)?),
+            SimpleExpression::IncludeValueSet(IncludeValueSet::Uri(uri)) => format!("^{uri}"),
+            SimpleExpression::IncludeValueSet(IncludeValueSet::SystemUri(system)) => {
+                format!("^{}", canonical(&system.uri, system.version.as_deref()))
+            }
+        },
+    };
+    // Adjacent scopes such as (a)(b)x are ambiguous; preserve the nested group.
+    if part.system_uri.is_some()
+        && matches!(&part.content, SubExpressionContent::Nested(nested)
+            if nested.operation.is_none() && nested.sub_expr.system_uri.is_some())
+    {
+        rendered.push('(');
+        rendered.push_str(&expression);
+        rendered.push(')');
+    } else {
+        rendered.push_str(&expression);
+    }
+    Ok(rendered)
+}
+
+fn render_expression(expr: &Expression) -> VclResult<String> {
+    let mut rendered = render_part(&expr.sub_expr)?;
+    match &expr.operation {
+        None => {}
+        Some(Operation::Exclusion(part)) => {
+            rendered = format!("({rendered})-({})", render_part(part)?);
+        }
+        Some(Operation::Conjunction(parts) | Operation::Disjunction(parts)) => {
+            let op = if matches!(expr.operation, Some(Operation::Conjunction(_))) {
+                ','
+            } else {
+                ';'
+            };
+            for part in parts {
+                rendered.push(op);
+                rendered.push_str(&render_part(part)?);
             }
         }
     }
+    Ok(rendered)
+}
 
-    /// Map "of" source to filter value
-    fn map_of_source_to_value(&self, source: &OfSource) -> VclResult<String> {
-        match source {
-            OfSource::Code(code) => Ok(code.value().to_string()),
-            OfSource::CodeList(codes) => {
-                let code_strs: Vec<String> = codes.iter().map(|c| c.value().to_string()).collect();
-                Ok(code_strs.join(","))
-            }
-            OfSource::Wildcard => Ok("*".to_string()),
-            OfSource::Uri(uri) => Ok(uri.clone()),
-            OfSource::FilterList(_) => Err(VclError::parse_error(
-                "Complex filter lists not supported in FHIR translation",
-                0,
-                "",
-            )),
-        }
-    }
-
-    /// Get system URI from sub-expression
-    /// Get system URI and version from a sub-expression
-    fn get_system_and_version_from_sub_expr(
-        &self,
-        sub_expr: &SubExpression,
-    ) -> (Option<String>, Option<String>) {
-        match &sub_expr.system_uri {
-            Some(uri) => (Some(uri.uri.clone()), uri.version.clone()),
-            _ => (None, None),
-        }
-    }
-
-    /// Merge one include into another
-    fn merge_include_into(
-        &self,
-        source: &ValueSetInclude,
-        target: &mut ValueSetInclude,
-    ) -> VclResult<()> {
-        // Merge concepts
-        for concept in &source.concept {
-            if !target.concept.iter().any(|c| c.code == concept.code) {
-                target.concept.push(concept.clone());
-            }
-        }
-
-        // Merge filters
-        for filter in &source.filter {
-            if !target.filter.iter().any(|f| {
-                f.property == filter.property && f.op == filter.op && f.value == filter.value
-            }) {
-                target.filter.push(filter.clone());
-            }
-        }
-
-        // Merge valueset references
-        for vs in &source.value_set {
-            if !target.value_set.contains(vs) {
-                target.value_set.push(vs.clone());
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Check if includes should be combined for disjunction (concepts) or kept separate (filters)
-    fn should_combine_disjunction_includes(
-        &self,
-        main_include: &Option<ValueSetInclude>,
-        sub_includes: &[ValueSetInclude],
-    ) -> bool {
-        // If main include has filters, don't combine
-        if let Some(main) = main_include {
-            if !main.filter.is_empty() {
-                return false;
-            }
-        }
-
-        // If any sub-include has filters, don't combine
-        for include in sub_includes {
-            if !include.filter.is_empty() {
-                return false;
-            }
-        }
-
-        // Only combine if all includes are concept-only (no filters)
-        true
-    }
-
-    /// Check if an expression can be translated to FHIR ValueSet.compose
-    /// Only filter expressions and codes are translatable, not value set expressions
-    fn is_expression_translatable(&self, expr: &Expression) -> VclResult<()> {
-        self.check_sub_expression_translatable(&expr.sub_expr)?;
-
-        if let Some(ref operation) = expr.operation {
-            match operation {
-                Operation::Conjunction(sub_exprs) | Operation::Disjunction(sub_exprs) => {
-                    for sub_expr in sub_exprs {
-                        self.check_sub_expression_translatable(sub_expr)?;
-                    }
-                }
-                Operation::Exclusion(sub_expr) => {
-                    self.check_sub_expression_translatable(sub_expr)?;
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Check if a sub-expression is translatable
-    fn check_sub_expression_translatable(&self, sub_expr: &SubExpression) -> VclResult<()> {
-        match &sub_expr.content {
-            SubExpressionContent::Simple(simple) => {
-                self.check_simple_expression_translatable(simple)?;
-            }
-            SubExpressionContent::Nested(nested_expr) => {
-                self.is_expression_translatable(nested_expr)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Check if a simple expression is translatable
-    fn check_simple_expression_translatable(&self, simple: &SimpleExpression) -> VclResult<()> {
-        use crate::ast::{Filter, SimpleExpression};
-
-        match simple {
-            SimpleExpression::Wildcard => Ok(()), // * is translatable as a concept
-            SimpleExpression::Code(_) => Ok(()),  // Codes are translatable
-            SimpleExpression::IncludeValueSet(_) => Ok(()), // ValueSet includes are translatable
-            SimpleExpression::Filter(filter) => {
-                // Check if this is a translatable filter
-                match filter {
-                    Filter::PropertyFilter { .. } => Ok(()), // Property filters are translatable
-                    Filter::OfOperation { .. } => {
-                        // Of operations represent value sets, not filters
-                        Err(VclError::TranslationError {
-                            message: "Of operations (like '*.concept' or 'B.codeprop') represent value sets and cannot be translated to FHIR ValueSet.compose filters. Only filter expressions with operators (=, <<, etc.) can be translated.".to_string()
-                        })
-                    }
-                }
-            }
-            SimpleExpression::FilterList(filters) => {
-                // Check each filter in the list
-                for filter in filters {
-                    match filter {
-                        Filter::PropertyFilter { .. } => {} // OK
-                        Filter::OfOperation { .. } => {
-                            return Err(VclError::TranslationError {
-                                message: "Filter lists containing of operations cannot be translated to FHIR ValueSet.compose. Only property filters with operators are supported.".to_string()
-                            })
-                        }
-                    }
-                }
-                Ok(())
+fn implicit_part(part: &SubExpression, scope: Scope<'_>) -> VclResult<ValueSetInclude> {
+    let mut expression = render_part(part)?;
+    if part.system_uri.is_none() {
+        if let Some(system) = scope.0 {
+            let inner = match &part.content {
+                SubExpressionContent::Nested(nested) => render_expression(nested)?,
+                SubExpressionContent::Simple(_) => expression,
+            };
+            expression = format!("({})({inner})", canonical(system, scope.1));
+        } else if matches!(&part.content, SubExpressionContent::Nested(nested)
+            if matches!(nested.operation, Some(Operation::Exclusion(_))))
+        {
+            if let SubExpressionContent::Nested(nested) = &part.content {
+                expression = render_expression(nested)?;
             }
         }
     }
+    Ok(ValueSetInclude::new_valueset(checked_implicit_url(
+        &expression,
+    )?))
+}
+
+fn checked_implicit_url(expression: &str) -> VclResult<String> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut url = crate::parser::IMPLICIT_VALUE_SET_PREFIX.to_owned();
+    for byte in expression.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            url.push(char::from(byte));
+        } else {
+            url.push('%');
+            url.push(char::from(HEX[usize::from(byte >> 4)]));
+            url.push(char::from(HEX[usize::from(byte & 15)]));
+        }
+    }
+    crate::parse_vcl(&url).map_err(|error| {
+        translation_error(&format!(
+            "Cannot represent this operand as an implicit ValueSet: {error}"
+        ))
+    })?;
+    Ok(url)
 }
 
 impl Default for VclTranslator {
@@ -972,17 +709,24 @@ mod tests {
         let expr = parse_vcl("code1, code2, code3").unwrap();
         let compose = translator.translate(&expr).unwrap();
 
-        // Conjunction should create one include with multiple concepts (default behavior)
+        // The other two codes become separate intersected references, not
+        // alternative concepts in the include.
         assert_eq!(compose.include.len(), 1);
-        assert_eq!(compose.exclude.len(), 0);
-
+        assert!(compose.exclude.is_empty());
         let include = &compose.include[0];
-        assert_eq!(include.concept.len(), 3);
-
-        let codes: Vec<&str> = include.concept.iter().map(|c| c.code.as_str()).collect();
-        assert!(codes.contains(&"code1"));
-        assert!(codes.contains(&"code2"));
-        assert!(codes.contains(&"code3"));
+        assert_eq!(include.concept.len(), 1);
+        assert_eq!(include.concept[0].code, "code1");
+        assert_eq!(
+            include
+                .value_set
+                .iter()
+                .map(|uri| crate::decode_implicit_vcl_url(uri).unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "(http://snomed.info/sct)(code2)",
+                "(http://snomed.info/sct)(code3)"
+            ]
+        );
     }
 
     #[test]
@@ -1105,12 +849,13 @@ mod tests {
     #[test]
     fn test_system_uri_include_valueset() {
         let translator = VclTranslator::new();
-        let expr = parse_vcl("^(http://snomed.info/sct)").unwrap();
+        let expr = parse_vcl("^(http://example.org/vs|2026.1)").unwrap();
         let compose = translator.translate(&expr).unwrap();
 
         assert_eq!(compose.include.len(), 1);
         let include = &compose.include[0];
-        assert_eq!(include.system, Some("http://snomed.info/sct".to_string()));
+        assert_eq!(include.system, None);
+        assert_eq!(include.value_set, ["http://example.org/vs|2026.1"]);
     }
 
     #[test]
@@ -1308,20 +1053,28 @@ mod tests {
         // Second filter: has_dose_form << 1151133 (transformed from ^{concept<<1151133})
         let filter2 = &include.filter[1];
         assert_eq!(filter2.property, "has_dose_form");
-        assert_eq!(filter2.op, fhir::FilterOperator::IsA); // Transformed to is-a
-        assert_eq!(filter2.value, "1151133"); // Just the value from the nested filter
+        assert_eq!(filter2.op, fhir::FilterOperator::In);
+        assert_eq!(
+            crate::decode_implicit_vcl_url(&filter2.value).unwrap(),
+            "(http://snomed.info/sct)(concept<<1151133)"
+        );
     }
 
     #[test]
-    fn test_deeply_nested_filter_error() {
-        let translator = VclTranslator::with_default_system("http://snomed.info/sct".to_string());
-        let expr = parse_vcl("consists_of^{has_ingredient^{has_tradename=2201670}}").unwrap();
-        let result = translator.translate(&expr);
-
-        // Should return an error for deeply nested filters
-        assert!(result.is_err());
-        let error_msg = result.err().unwrap().to_string();
-        assert!(error_msg.contains("Complex nested filters are not yet implemented"));
+    fn test_deeply_nested_filter_preserves_original_constraints() {
+        let translator = VclTranslator::with_default_system("http://example.org".to_string());
+        let expr = parse_vcl("prop1^{prop2~^{prop3=value}}").unwrap();
+        let compose = translator.translate(&expr).unwrap();
+        let filter = &compose.include[0].filter[0];
+        assert_eq!(filter.op, fhir::FilterOperator::In);
+        let nested_ast = parse_vcl(&filter.value).unwrap();
+        let nested = VclTranslator::new().translate(&nested_ast).unwrap();
+        let nested_filter = &nested.include[0].filter[0];
+        assert_eq!(nested_filter.op, fhir::FilterOperator::NotIn);
+        assert_eq!(
+            crate::decode_implicit_vcl_url(&nested_filter.value).unwrap(),
+            "(http://example.org)(prop3=value)"
+        );
     }
 
     #[test]
@@ -1344,12 +1097,12 @@ mod tests {
             ("prop << value", fhir::FilterOperator::IsA),
             ("prop ~<< value", fhir::FilterOperator::IsNotA),
             ("prop < value", fhir::FilterOperator::DescendentOf),
-            ("prop ^ value", fhir::FilterOperator::In),
-            ("prop ~^ value", fhir::FilterOperator::NotIn),
+            ("prop ^ {A,B}", fhir::FilterOperator::In),
+            ("prop ~^ http://example.org/vs", fhir::FilterOperator::NotIn),
             ("prop >> value", fhir::FilterOperator::Generalizes),
             ("prop <! value", fhir::FilterOperator::ChildOf),
             ("prop !!< value", fhir::FilterOperator::DescendentLeaf),
-            ("prop ? value", fhir::FilterOperator::Exists),
+            ("prop ? true", fhir::FilterOperator::Exists),
         ];
 
         for (vcl_expr, expected_op) in test_cases {
@@ -1508,9 +1261,10 @@ mod tests {
     fn test_mixed_systems_with_nested_expressions() {
         // Test mixed systems with nested expressions
         let translator = VclTranslator::with_default_system("http://snomed.info/sct".to_string());
-        let expr =
-            parse_vcl("(http://loinc.org)(parent^{LP123}) ; (status = \"active\", category <<123)")
-                .unwrap();
+        let expr = parse_vcl(
+            "(http://loinc.org)(parent^{LP123,LP124}) ; (status = \"active\", category <<123)",
+        )
+        .unwrap();
         let compose = translator.translate(&expr).unwrap();
 
         assert_eq!(compose.include.len(), 2);

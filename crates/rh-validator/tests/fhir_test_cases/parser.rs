@@ -4,14 +4,37 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Manifest {
     #[serde(rename = "test-cases")]
     pub test_cases: Vec<TestCase>,
-    #[serde(default)]
     pub versions: HashMap<String, String>,
-    #[serde(default)]
     pub modules: HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct ManifestSource {
+    #[serde(rename = "test-cases")]
+    test_cases: Option<Vec<TestCase>>,
+    suites: Option<Vec<ModuleSuite>>,
+    #[serde(default)]
+    versions: HashMap<String, String>,
+    #[serde(default)]
+    modules: HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct ModuleSuite {
+    name: String,
+    #[serde(default)]
+    description: String,
+    suites: Vec<VersionSuite>,
+}
+
+#[derive(Deserialize)]
+struct VersionSuite {
+    version: String,
+    tests: Vec<TestCase>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -298,10 +321,38 @@ pub fn load_manifest(validator_dir: &Path) -> Result<Manifest> {
     let content = fs::read_to_string(&manifest_path)
         .with_context(|| format!("Failed to read manifest at {}", manifest_path.display()))?;
 
-    let manifest: Manifest =
-        serde_json::from_str(&content).context("Failed to parse manifest.json")?;
+    parse_manifest(&content).context("Failed to parse manifest.json")
+}
 
-    Ok(manifest)
+fn parse_manifest(content: &str) -> Result<Manifest> {
+    let source: ManifestSource = serde_json::from_str(content)?;
+    let mut modules = source.modules;
+    let test_cases = match (source.test_cases, source.suites) {
+        (Some(test_cases), None) => test_cases,
+        (None, Some(suites)) => {
+            let mut test_cases = Vec::new();
+            for module in suites {
+                modules
+                    .entry(module.name.clone())
+                    .or_insert(module.description);
+                for version in module.suites {
+                    for mut case in version.tests {
+                        case.module.get_or_insert_with(|| module.name.clone());
+                        case.version.get_or_insert_with(|| version.version.clone());
+                        test_cases.push(case);
+                    }
+                }
+            }
+            test_cases
+        }
+        _ => anyhow::bail!("Manifest must contain exactly one of test-cases or suites"),
+    };
+
+    Ok(Manifest {
+        test_cases,
+        versions: source.versions,
+        modules,
+    })
 }
 
 pub fn load_expected_outcome(path: &Path) -> Result<ExpectedOutcome> {
@@ -410,6 +461,57 @@ impl InlineOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_manifest_normalizes_grouped_suites() {
+        let json = r#"{
+          "versions": {"terminology": "7.4.0"},
+          "suites": [
+            {"name":"general","description":"General cases","suites":[
+              {"version":"4.0","tests":[{"name":"r4","file":"r4.json","java":"java/r4.json"}]},
+              {"version":"5.0","tests":[{"name":"r5","file":"r5.json"}]}
+            ]},
+            {"name":"security","suites":[
+              {"version":"4.0","tests":[{"name":"disabled","file":"disabled.json","use-test":false}]}
+            ]}
+          ]
+        }"#;
+        let manifest = parse_manifest(json).unwrap();
+        assert_eq!(manifest.versions["terminology"], "7.4.0");
+        assert_eq!(manifest.modules["general"], "General cases");
+        assert_eq!(manifest.test_cases.len(), 3);
+        assert_eq!(manifest.test_cases[0].version.as_deref(), Some("4.0"));
+        assert_eq!(manifest.test_cases[0].module.as_deref(), Some("general"));
+        assert_eq!(manifest.test_cases[1].version.as_deref(), Some("5.0"));
+        assert_eq!(manifest.test_cases[2].module.as_deref(), Some("security"));
+        assert_eq!(manifest.r4_test_cases().count(), 1);
+        assert_eq!(
+            manifest.test_cases[0].get_expected_outcome_path(Path::new("validator")),
+            Some(Path::new("validator").join("outcomes/java/r4.json"))
+        );
+    }
+
+    #[test]
+    fn test_manifest_accepts_the_legacy_flat_shape() {
+        let manifest = parse_manifest(
+            r#"{
+          "modules": {"general": "General cases"},
+          "test-cases": [{"name":"r4","file":"r4.json","version":"4.0","module":"general"}]
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(manifest.test_cases.len(), 1);
+        assert_eq!(manifest.modules["general"], "General cases");
+        assert_eq!(manifest.test_cases[0].version.as_deref(), Some("4.0"));
+        assert_eq!(manifest.test_cases[0].module.as_deref(), Some("general"));
+    }
+
+    #[test]
+    fn test_manifest_rejects_missing_or_conflicting_forms() {
+        for invalid in ["{}", r#"{"suites":[],"test-cases":[]}"#] {
+            assert!(parse_manifest(invalid).is_err());
+        }
+    }
 
     #[test]
     #[cfg(feature = "fhir-test-cases")]

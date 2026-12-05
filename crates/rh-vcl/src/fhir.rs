@@ -1,7 +1,7 @@
 //! FHIR ValueSet Compose types
 //!
-//! This module defines Rust types that match the FHIR R4/R5 ValueSet.compose structure
-//! for representing the result of VCL to FHIR translation.
+//! This module defines the FHIR ValueSet.compose output shape and R5 filter operator
+//! vocabulary. R4 consumers must not use R5-only operators.
 
 use serde::{Deserialize, Serialize};
 
