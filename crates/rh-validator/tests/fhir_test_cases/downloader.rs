@@ -4,10 +4,12 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-const FHIR_TEST_CASES_URL: &str =
-    "https://github.com/FHIR/fhir-test-cases/archive/refs/heads/master.zip";
+const FHIR_TEST_CASES_REVISION: &str = "8bf99fc989fd8896d82ae59d46827d544c23889e";
 const VERSION_FILE: &str = "VERSION";
-const EXPECTED_VERSION: &str = "master-snapshot";
+
+fn source_url() -> String {
+    format!("https://github.com/FHIR/fhir-test-cases/archive/{FHIR_TEST_CASES_REVISION}.zip")
+}
 
 // Serializes concurrent download attempts across test threads in the same process.
 static DOWNLOAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -33,7 +35,7 @@ pub fn ensure_test_cases() -> Result<PathBuf> {
     }
 
     println!("Downloading FHIR test cases from GitHub...");
-    println!("URL: {FHIR_TEST_CASES_URL}");
+    println!("URL: {}", source_url());
     println!("Cache: {}", cache_dir.display());
 
     download_and_extract(&cache_dir).context("Failed to download and extract FHIR test cases")?;
@@ -49,7 +51,7 @@ fn get_cache_dir() -> Result<PathBuf> {
     let cache_dir = dirs::cache_dir()
         .unwrap_or_else(|| PathBuf::from("target"))
         .join("rh")
-        .join("fhir-test-cases");
+        .join(format!("fhir-test-cases-{FHIR_TEST_CASES_REVISION}"));
 
     Ok(cache_dir)
 }
@@ -65,12 +67,12 @@ fn is_cache_valid(cache_dir: &Path) -> Result<bool> {
     }
 
     let cached_version = fs::read_to_string(&version_file)?;
-    Ok(cached_version.trim() == EXPECTED_VERSION)
+    Ok(cached_version.trim() == FHIR_TEST_CASES_REVISION)
 }
 
 fn mark_cache_version(cache_dir: &Path) -> Result<()> {
     let version_file = cache_dir.join(VERSION_FILE);
-    fs::write(version_file, EXPECTED_VERSION)?;
+    fs::write(version_file, FHIR_TEST_CASES_REVISION)?;
     Ok(())
 }
 
@@ -90,7 +92,7 @@ fn download_and_extract(cache_dir: &Path) -> Result<()> {
 
     println!("  Fetching ZIP archive...");
     let response = client
-        .get(FHIR_TEST_CASES_URL)
+        .get(source_url())
         .send()
         .context("Failed to send HTTP request")?;
 
@@ -106,6 +108,7 @@ fn download_and_extract(cache_dir: &Path) -> Result<()> {
     let cursor = Cursor::new(bytes);
     let mut archive = ZipArchive::new(cursor).context("Failed to open ZIP archive")?;
 
+    let archive_root = format!("fhir-test-cases-{FHIR_TEST_CASES_REVISION}");
     let mut extracted_files = 0;
     for i in 0..archive.len() {
         let mut file = archive.by_index(i)?;
@@ -113,11 +116,10 @@ fn download_and_extract(cache_dir: &Path) -> Result<()> {
             .enclosed_name()
             .context("Invalid path in ZIP archive")?;
 
-        let outpath = if let Ok(stripped) = outpath.strip_prefix("fhir-test-cases-master") {
-            cache_dir.join(stripped)
-        } else {
-            cache_dir.join(outpath)
-        };
+        let relative_path = outpath
+            .strip_prefix(&archive_root)
+            .context("Unexpected FHIR test cases ZIP archive root")?;
+        let outpath = cache_dir.join(relative_path);
 
         if file.is_dir() {
             fs::create_dir_all(&outpath)?;
