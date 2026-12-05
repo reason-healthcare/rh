@@ -278,7 +278,7 @@ fn system_uri(input: &str) -> IResult<&str, SystemUri> {
 /// Version identifiers can be URIs. Parentheses and the canonical separator cannot be literal.
 fn version_string(input: &str) -> IResult<&str, &str> {
     take_while1(|c: char| {
-        !c.is_whitespace() && !matches!(c, '|' | '(' | ')' | '{' | '}' | ';' | ',')
+        !c.is_whitespace() && !matches!(c, '|' | '(' | ')' | '{' | '}' | ';' | ',' | '"' | '\\')
     })(input)
 }
 

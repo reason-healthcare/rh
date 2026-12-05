@@ -119,6 +119,8 @@ fn reference_lexer_rejects_invalid_operands_without_panicking() {
         "\na",
         "a\n;b",
         "a;b,c",
+        r#"(http://example.org/system|release"4)a"#,
+        r#"(http://example.org/system|release\4)a"#,
         r#""😀ä" !"#,
     ] {
         assert!(
