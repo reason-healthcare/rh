@@ -671,8 +671,11 @@ Select a named definition with `--expression` to compile the typed plan
 from `cql plan`. The plan's Condition scan requires `id`, `patient_id`,
 `system`, and `code`. Its membership filter fixes the qualified value-set
 requirement and the output selects distinct Condition/patient pairs.
-The command validates supplied views against this scan. Unsupported
-definitions and view shapes produce a lowering error.
+The command validates supplied views against this scan and checks their
+canonical URL. Pass the same `--canonical-base` to `emit-views` and
+`emit-sql` when using a custom base. An explicit `null` is equivalent to
+omission for optional fields the plan leaves unset.
+Unsupported definitions and view shapes produce a lowering error.
 
 ```bash
 rh cql plan cohort.cql --expression 'Diabetes Conditions'
@@ -690,7 +693,7 @@ rh cql emit-sql [OPTIONS] <FILE>
 - `--views <PATH>` - ViewDefinition JSON file or directory. May be specified multiple times.
 - `--out <PATH>` - Output file path. Defaults to stdout.
 - `--sql-only` - Emit only SQL text instead of a SQLQuery Library JSON artifact
-- `--canonical-base <URL>` - Canonical base URL for generated in-memory ViewDefinitions
+- `--canonical-base <URL>` - Canonical base URL for generated views and view validation with `--expression`
 - `--lib-path <DIR>` - Additional directory to search for included CQL libraries
 
 **Examples:**

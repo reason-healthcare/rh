@@ -347,7 +347,7 @@ pub enum CqlCommands {
         #[clap(long)]
         sql_only: bool,
 
-        /// Canonical base URL for generated in-memory ViewDefinition artifacts
+        /// Canonical base URL for generated views and view validation with --expression
         #[clap(long, default_value = "https://reason.health/rh/generated/sql-on-fhir")]
         canonical_base: String,
 
@@ -1441,7 +1441,8 @@ fn load_view_definitions(
         let view = serde_json::from_str::<ViewDefinitionArtifact>(&contents)
             .with_context(|| format!("Failed to parse ViewDefinition {}", file.display()))?;
         if validate_shape {
-            let supplied: serde_json::Value = serde_json::from_str(&contents)?;
+            let mut supplied = serde_json::from_str(&contents)?;
+            normalize_optional_view_fields(&mut supplied);
             if serde_json::to_value(&view)? != supplied {
                 bail!(
                     "ViewDefinition {} contains a shape the executable plan cannot validate",
@@ -1456,6 +1457,23 @@ fn load_view_definitions(
         bail!("No ViewDefinition JSON files were found");
     }
     Ok(views)
+}
+
+fn normalize_optional_view_fields(view: &mut serde_json::Value) {
+    use serde_json::Value;
+
+    let Some(selects) = view.get_mut("select").and_then(Value::as_array_mut) else {
+        return;
+    };
+    // Keep unrecognized fields for the round-trip comparison.
+    for select in selects.iter_mut().filter_map(Value::as_object_mut) {
+        select.retain(|key, value| key != "forEachOrNull" || !value.is_null());
+        if let Some(columns) = select.get_mut("column").and_then(Value::as_array_mut) {
+            for column in columns.iter_mut().filter_map(Value::as_object_mut) {
+                column.retain(|key, value| key != "type" || !value.is_null());
+            }
+        }
+    }
 }
 
 fn collect_view_definition_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {

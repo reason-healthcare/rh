@@ -581,11 +581,16 @@ impl ExecutableRelationalPlan {
             || view.resource != expected.resource
             || view.name != expected.name
             || view.id != expected.id
-            || view.url.trim().is_empty()
         {
             return Err(format!(
-                "executable SQL requires the {} Condition ViewDefinition and its canonical URL",
+                "executable SQL requires the {} Condition ViewDefinition",
                 expected.name
+            ));
+        }
+        if view.url != expected.url {
+            return Err(format!(
+                "ViewDefinition '{}' must have canonical URL '{}' (received '{}')",
+                view.name, expected.url, view.url
             ));
         }
         if view.select != expected.select {
@@ -916,6 +921,11 @@ define "Has a Condition": exists "Chosen Conditions"
             .emit_sql(&[generated.clone(), generated.clone()], BASE)
             .unwrap_err()
             .contains("exactly one"));
+
+        let different_base = plan.emit_views("https://example.org/other");
+        let error = plan.emit_sql(&different_base.views, BASE).unwrap_err();
+        assert!(error.contains("must have canonical URL"));
+        assert!(error.contains(&generated.url));
 
         let mut invalid = generated.clone();
         invalid.select[0].column[1].path = "subject.reference".to_owned();

@@ -582,6 +582,7 @@ define "Other Conditions": [Condition: "Other"]
 define "Diabetes Conditions": [Condition: "Diabetes"]
 "#;
     let selection = ["-", "--expression", "Diabetes Conditions"];
+    let canonical = ["--canonical-base", "https://example.org/sql"];
     let directory = TempDir::new().unwrap();
     let views = directory.path().join("views");
     let view_path = views.join("condition_view.json");
@@ -598,6 +599,7 @@ define "Diabetes Conditions": [Condition: "Diabetes"]
     rh_cmd()
         .args(["cql", "emit-views"])
         .args(selection)
+        .args(canonical)
         .arg("--out")
         .arg(&views)
         .write_stdin(cql)
@@ -606,6 +608,7 @@ define "Diabetes Conditions": [Condition: "Diabetes"]
     rh_cmd()
         .args(["cql", "emit-sql"])
         .args(selection)
+        .args(canonical)
         .arg("--views")
         .arg(&views)
         .arg("--out")
@@ -614,6 +617,10 @@ define "Diabetes Conditions": [Condition: "Diabetes"]
         .assert()
         .success();
     let library: serde_json::Value = serde_json::from_slice(&fs::read(query).unwrap()).unwrap();
+    assert_eq!(
+        library["relatedArtifact"][0]["resource"],
+        "https://example.org/sql/ViewDefinition/condition_view"
+    );
     let sql = library["content"][0]["extension"]
         .as_array()
         .unwrap()
@@ -624,9 +631,15 @@ define "Diabetes Conditions": [Condition: "Diabetes"]
         .unwrap();
     assert!(sql.contains("DiabetesMeasure|1.0.0|Diabetes"));
     assert!(!sql.contains("DiabetesMeasure|1.0.0|Other"));
+
+    let mut supplied_view: serde_json::Value =
+        serde_json::from_slice(&fs::read(&view_path).unwrap()).unwrap();
+    supplied_view["select"][0]["forEachOrNull"] = serde_json::Value::Null;
+    fs::write(&view_path, serde_json::to_vec(&supplied_view).unwrap()).unwrap();
     rh_cmd()
         .args(["cql", "emit-sql"])
         .args(selection)
+        .args(canonical)
         .arg("--views")
         .arg(&views)
         .arg("--sql-only")
@@ -635,25 +648,29 @@ define "Diabetes Conditions": [Condition: "Diabetes"]
         .success()
         .stdout(sql.to_owned());
 
-    let mut filtered_view: serde_json::Value =
-        serde_json::from_slice(&fs::read(&view_path).unwrap()).unwrap();
-    filtered_view["where"] = serde_json::json!([{ "path": "false" }]);
-    fs::write(&view_path, serde_json::to_vec(&filtered_view).unwrap()).unwrap();
     let rejected_query = directory.path().join("rejected-query.json");
-    rh_cmd()
-        .args(["cql", "emit-sql"])
-        .args(selection)
-        .arg("--views")
-        .arg(&views)
-        .arg("--out")
-        .arg(&rejected_query)
-        .write_stdin(cql)
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains(
-            "contains a shape the executable plan cannot validate",
-        ));
-    assert!(!rejected_query.exists());
+    for unsupported in [
+        serde_json::json!([{ "path": "false" }]),
+        serde_json::Value::Null,
+    ] {
+        supplied_view["where"] = unsupported;
+        fs::write(&view_path, serde_json::to_vec(&supplied_view).unwrap()).unwrap();
+        rh_cmd()
+            .args(["cql", "emit-sql"])
+            .args(selection)
+            .args(canonical)
+            .arg("--views")
+            .arg(&views)
+            .arg("--out")
+            .arg(&rejected_query)
+            .write_stdin(cql)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "contains a shape the executable plan cannot validate",
+            ));
+        assert!(!rejected_query.exists());
+    }
 
     let unversioned = cql.replace(
         "'http://example.org/ValueSet/diabetes' version '1.0.0'",
