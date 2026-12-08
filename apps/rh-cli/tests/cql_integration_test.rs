@@ -572,6 +572,103 @@ fn test_emit_sql_writes_sql_query_library() {
 }
 
 #[test]
+fn selected_relational_plan_emits_views_and_both_sql_formats() {
+    let cql = r#"library DiabetesMeasure version '1.0.0'
+using FHIR version '4.0.1'
+valueset "Other": 'http://example.org/ValueSet/other' version '1.0.0'
+valueset "Diabetes": 'http://example.org/ValueSet/diabetes' version '1.0.0'
+context Patient
+define "Other Conditions": [Condition: "Other"]
+define "Diabetes Conditions": [Condition: "Diabetes"]
+"#;
+    let selection = ["-", "--expression", "Diabetes Conditions"];
+    let directory = TempDir::new().unwrap();
+    let views = directory.path().join("views");
+    let view_path = views.join("condition_view.json");
+    let query = directory.path().join("membership-query.json");
+
+    rh_cmd()
+        .args(["cql", "plan"])
+        .args(selection)
+        .write_stdin(cql)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("InValueSet"))
+        .stdout(predicate::str::contains("DiabetesMeasure|1.0.0|Diabetes"));
+    rh_cmd()
+        .args(["cql", "emit-views"])
+        .args(selection)
+        .arg("--out")
+        .arg(&views)
+        .write_stdin(cql)
+        .assert()
+        .success();
+    rh_cmd()
+        .args(["cql", "emit-sql"])
+        .args(selection)
+        .arg("--views")
+        .arg(&views)
+        .arg("--out")
+        .arg(&query)
+        .write_stdin(cql)
+        .assert()
+        .success();
+    let library: serde_json::Value = serde_json::from_slice(&fs::read(query).unwrap()).unwrap();
+    let sql = library["content"][0]["extension"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|extension| extension["url"].as_str().unwrap().ends_with("/sql-text"))
+        .unwrap()["valueString"]
+        .as_str()
+        .unwrap();
+    assert!(sql.contains("DiabetesMeasure|1.0.0|Diabetes"));
+    assert!(!sql.contains("DiabetesMeasure|1.0.0|Other"));
+    rh_cmd()
+        .args(["cql", "emit-sql"])
+        .args(selection)
+        .arg("--views")
+        .arg(&views)
+        .arg("--sql-only")
+        .write_stdin(cql)
+        .assert()
+        .success()
+        .stdout(sql.to_owned());
+
+    let mut filtered_view: serde_json::Value =
+        serde_json::from_slice(&fs::read(&view_path).unwrap()).unwrap();
+    filtered_view["where"] = serde_json::json!([{ "path": "false" }]);
+    fs::write(&view_path, serde_json::to_vec(&filtered_view).unwrap()).unwrap();
+    let rejected_query = directory.path().join("rejected-query.json");
+    rh_cmd()
+        .args(["cql", "emit-sql"])
+        .args(selection)
+        .arg("--views")
+        .arg(&views)
+        .arg("--out")
+        .arg(&rejected_query)
+        .write_stdin(cql)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "contains a shape the executable plan cannot validate",
+        ));
+    assert!(!rejected_query.exists());
+
+    let unversioned = cql.replace(
+        "'http://example.org/ValueSet/diabetes' version '1.0.0'",
+        "'http://example.org/ValueSet/diabetes'",
+    );
+    rh_cmd()
+        .args(["cql", "plan"])
+        .args(selection)
+        .write_stdin(unversioned)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("version"));
+}
+
+#[test]
 fn test_emit_runtime_writes_measure_runtime_manifest() {
     let dir = TempDir::new().unwrap();
     let cql_path = dir.path().join("measure.cql");

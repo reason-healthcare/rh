@@ -356,11 +356,16 @@ consumed by external runtimes without linking to compiler internals.
 
 ### Experimental Relational Algebra
 
-Reviewed against `10313d4e` on 2026-10-02. The relational plan is an inspectable
-first-pass sketch, not yet an executable or stable semantic IR. The
-[relational analytics plan](../../docs/cql-sql-on-fhir-relational-plan.md)
-describes the intended compiler pipeline. The current helpers take these
-separate paths:
+The named-expression pilot lowers a direct FHIR R4 Condition retrieve
+with a versioned ValueSet in Patient context to an executable relational
+plan. `cql plan --expression` shows the scan, membership filter, and
+distinct Condition/patient projection. `emit-views --expression` reads the
+scan to generate its input contract, and `emit-sql --expression` lowers
+the plan after validating the view. Both raw SQL and its Library come
+from the same emission.
+
+The [relational analytics plan](../../docs/cql-sql-on-fhir-relational-plan.md)
+describes the broader pipeline. The default CLI helpers use these paths:
 
 ```text
 ELM library
@@ -373,7 +378,7 @@ ELM library
 ELM metadata + artifact paths + result mappings -> runtime manifest
 ```
 
-`emit_sql_text` does not consume `relational_plan`. The CLI's
+`emit_sql_text` uses the retrieve-based path shown above. The CLI's
 `compile_library_for_analysis` supplies the main compiled library, not the
 included-library closure. Recognizing a node kind therefore does not establish
 that its dependencies or semantics reach generated SQL.

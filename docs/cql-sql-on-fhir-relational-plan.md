@@ -1,9 +1,11 @@
 # CQL to SQL-on-FHIR Relational Analytics Plan
 
-This document describes the target architecture. Reviewed 2026-10-02 against
-`10313d4e`; the [current RA implementation](../crates/rh-cql/ARCHITECTURE.md#experimental-relational-algebra)
-is a diagnostic sketch, and SQL emission still bypasses it. The coordinated MVP
-backlog and local demonstration guide live in the separate
+This document describes the target architecture. The
+[named-expression pilot](../crates/rh-cql/ARCHITECTURE.md#experimental-relational-algebra)
+uses an executable plan for a direct FHIR R4 Condition retrieve with a
+versioned value set in Patient context. Select the expression with
+`--expression` in `rh cql plan`, `emit-views`, and `emit-sql`. The
+coordinated MVP backlog and local demonstration guide live in the separate
 `reasonhealth-analytics` repository at `docs/cms122-measure-validation-plan.md`
 and `docs/local-demo.md`.
 

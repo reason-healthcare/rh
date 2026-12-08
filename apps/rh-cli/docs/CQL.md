@@ -480,12 +480,13 @@ retrieves:
 
 ### `rh cql plan`
 
-Build a first-pass relational plan from compiled ELM.
+Inspect the relational plan for compiled CQL.
 
-The current output is a shallow diagnostic tree, not an executable clinical
-IR. Generic `Expr` nodes retain the ELM kind without its operands or reference
-identity; query sort and aggregate nodes retain only placeholders. The
-`--target` value is a label, and SQL emission does not consume this plan.
+By default, the command shows a diagnostic tree. Generic `Expr` nodes
+record the ELM operation kind, and query sort and aggregate nodes mark
+where those operations occur. With `--expression`, the command shows the
+typed plan that drives SQL generation for a named FHIR R4 Condition
+retrieve in Patient context with a versioned value set.
 
 **Usage:**
 ```bash
@@ -493,6 +494,7 @@ rh cql plan [OPTIONS] <FILE>
 ```
 
 **Options:**
+- `--expression <NAME>` - Inspect the executable plan for one supported CQL definition
 - `--target <TARGET>` - Planning target label [default: `relational`]
 - `--display-format <FORMAT>` - Display format: `pretty`, `json` [default: `pretty`]
 - `--lib-path <DIR>` - Additional directory to search for included CQL libraries
@@ -577,12 +579,16 @@ Current projections are derived from main-library retrieve metadata, not the
 complete relational plan or included-library dependency closure. They may omit
 fields needed by clinical predicates elsewhere in the measure.
 
+With `--expression`, the command emits the ViewDefinition from the
+selected executable plan's scan.
+
 **Usage:**
 ```bash
 rh cql emit-views [OPTIONS] <FILE> --out <DIR>
 ```
 
 **Options:**
+- `--expression <NAME>` - Emit the ViewDefinition for one supported CQL definition
 - `--out <DIR>` - Output directory for generated ViewDefinition JSON files
 - `--canonical-base <URL>` - Canonical base URL for generated ViewDefinitions
 - `--lib-path <DIR>` - Additional directory to search for included CQL libraries
@@ -661,12 +667,26 @@ patient-level population logic, and complete measure semantics remain
 incomplete, so successful artifact generation is not a claim of general
 CQL-to-SQL equivalence.
 
+Select a named definition with `--expression` to compile the typed plan
+from `cql plan`. The plan's Condition scan requires `id`, `patient_id`,
+`system`, and `code`. Its membership filter fixes the qualified value-set
+requirement and the output selects distinct Condition/patient pairs.
+The command validates supplied views against this scan. Unsupported
+definitions and view shapes produce a lowering error.
+
+```bash
+rh cql plan cohort.cql --expression 'Diabetes Conditions'
+rh cql emit-views cohort.cql --expression 'Diabetes Conditions' --out views/
+rh cql emit-sql cohort.cql --expression 'Diabetes Conditions' --views views/ --out query-library.json
+```
+
 **Usage:**
 ```bash
 rh cql emit-sql [OPTIONS] <FILE>
 ```
 
 **Options:**
+- `--expression <NAME>` - Emit SQL for one supported CQL definition from the typed plan
 - `--views <PATH>` - ViewDefinition JSON file or directory. May be specified multiple times.
 - `--out <PATH>` - Output file path. Defaults to stdout.
 - `--sql-only` - Emit only SQL text instead of a SQLQuery Library JSON artifact
