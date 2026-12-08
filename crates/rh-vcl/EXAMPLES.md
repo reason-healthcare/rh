@@ -413,39 +413,20 @@ Examples marked as requiring a default system will only work in these contexts.
 
 ### Conjunction (AND)
 
-**VCL:** `(http://snomed.info/sct)123456, 789012, 345678`
+**VCL:** `(http://example.org/system)(status=active,parent=B)`
 
-**Description:** Include multiple specific codes from the same system.
+**Description:** Both filters must match in the same system. For alternative codes, use `;` instead of `,`.
 
 **FHIR Output:**
 ```json
 {
-  "include": [
-    {
-      "system": "http://snomed.info/sct",
-      "concept": [
-        {
-          "code": "123456"
-        }
-      ]
-    },
-    {
-      "system": "http://snomed.info/sct",
-      "concept": [
-        {
-          "code": "789012"
-        }
-      ]
-    },
-    {
-      "system": "http://snomed.info/sct",
-      "concept": [
-        {
-          "code": "345678"
-        }
-      ]
-    }
-  ]
+  "include": [{
+    "system": "http://example.org/system",
+    "filter": [
+      {"property": "status", "op": "=", "value": "active"},
+      {"property": "parent", "op": "=", "value": "B"}
+    ]
+  }]
 }
 ```
 
@@ -506,39 +487,9 @@ Examples marked as requiring a default system will only work in these contexts.
 
 ### Mixed Operations
 
-**VCL:** `(http://snomed.info/sct)status = "active", (http://snomed.info/sct)category << 123456`
+**VCL:** `(http://example.org/system)((status=active,parent=B);(status=review,parent=C))`
 
-**Description:** Codes with active status AND codes with category under 123456 (conjunction of filters).
-
-**FHIR Output:**
-```json
-{
-  "include": [
-    {
-      "system": "http://snomed.info/sct",
-      "filter": [
-        {
-          "property": "status",
-          "op": "=",
-          "value": "active"
-        }
-      ]
-    },
-    {
-      "system": "http://snomed.info/sct",
-      "filter": [
-        {
-          "property": "category",
-          "op": "is-a",
-          "value": "123456"
-        }
-      ]
-    }
-  ]
-}
-```
-
----
+**Description:** The two explicitly grouped alternatives form two includes. The filters within each include are conjunctive.
 
 ## Complex Expressions
 
@@ -673,59 +624,34 @@ Examples marked as requiring a default system will only work in these contexts.
 }
 ```
 
-### ValueSet with System URI
+### Parenthesized, Versioned ValueSet Canonical
 
-**VCL:** `^(http://snomed.info/sct)`
+**VCL:** `^(http://example.org/fhir/ValueSet/medications|1.0)`
 
-**Description:** Include all codes from a specific code system (equivalent to wildcard with system).
+**Description:** Reference version 1.0 of the named ValueSet. For all codes in a system, write `(http://example.org/system)*` instead.
 
 **FHIR Output:**
 ```json
 {
-  "include": [
-    {
-      "system": "http://snomed.info/sct"
-    }
-  ]
+  "include": [{"valueSet": ["http://example.org/fhir/ValueSet/medications|1.0"]}]
 }
 ```
 
 ### Mixed ValueSet and Code Inclusions
 
-**VCL:** `^http://example.org/fhir/ValueSet/base-codes, (http://snomed.info/sct)123456, 789012`
+**VCL:** `^http://example.org/fhir/ValueSet/base-codes;(http://snomed.info/sct)(123456;789012)`
 
-**Description:** Include a ValueSet plus additional specific codes.
+**Description:** Union a ValueSet with two additional codes. Use an intersection when both criteria must match.
 
 **FHIR Output:**
 ```json
 {
   "include": [
-    {
-      "valueSet": [
-        "http://example.org/fhir/ValueSet/base-codes"
-      ]
-    },
-    {
-      "system": "http://snomed.info/sct",
-      "concept": [
-        {
-          "code": "123456"
-        }
-      ]
-    },
-    {
-      "system": "http://snomed.info/sct",
-      "concept": [
-        {
-          "code": "789012"
-        }
-      ]
-    }
+    {"valueSet": ["http://example.org/fhir/ValueSet/base-codes"]},
+    {"system": "http://snomed.info/sct", "concept": [{"code": "123456"}, {"code": "789012"}]}
   ]
 }
 ```
-
----
 
 ## Of Operations
 
@@ -863,7 +789,7 @@ Filter lists allow you to specify multiple filters that must all match (logical 
 
 **VCL:** `(http://snomed.info/sct){has_ingredient=1886, has_dose_form^{concept<<1151133}}`
 
-**Description:** Complex filter lists with multiple filters. When using the `^{filter}` syntax, the inner filter's operator is extracted and applied directly.
+**Description:** The outer membership operator remains `in`. Its value is a VCL v1 implicit ValueSet for the scoped inner filter, not the inner operator/value pair.
 
 **FHIR Output:**
 ```json
@@ -879,8 +805,8 @@ Filter lists allow you to specify multiple filters that must all match (logical 
         },
         {
           "property": "has_dose_form",
-          "op": "is-a",
-          "value": "1151133"
+          "op": "in",
+          "value": "http://fhir.org/VCL?v1=%28http%3A%2F%2Fsnomed.info%2Fsct%29%28concept%3C%3C1151133%29"
         }
       ]
     }
@@ -1037,13 +963,13 @@ rh vcl translate --default-system "http://snomed.info/sct" "(has_ingredient=1886
 
 ### Clinical Conditions
 
-**VCL:** `(http://snomed.info/sct)category << 404684003, status = "active" - {inactive, "entered-in-error"}`
+**VCL:** `(http://snomed.info/sct)((concept<<404684003)-(inactive=true))`
 
-**Description:** Active clinical findings (SNOMED CT), excluding inactive or erroneous entries.
+**Description:** SNOMED CT clinical findings, excluding inactive concepts.
 
 ### Laboratory Results
 
-**VCL:** `(http://loinc.org)CLASS = "CHEM", STATUS = "ACTIVE"; (http://snomed.info/sct)category << 108252007`
+**VCL:** `(http://loinc.org)(CLASS="CHEM",STATUS="ACTIVE");(http://snomed.info/sct)concept<<108252007`
 
 **Description:** Active chemistry lab tests from LOINC or laboratory procedures from SNOMED CT.
 
@@ -1055,15 +981,15 @@ rh vcl translate --default-system "http://snomed.info/sct" "(has_ingredient=1886
 
 ### Comprehensive ValueSet
 
-**VCL:** `^http://hl7.org/fhir/ValueSet/condition-clinical, (http://snomed.info/sct)category << 404684003, status = "active" - {inactive, deprecated, "not applicable"}`
+**VCL:** `^http://hl7.org/fhir/ValueSet/condition-clinical;(http://snomed.info/sct)(concept<<404684003,inactive=false)`
 
-**Description:** Base condition clinical codes plus active SNOMED CT clinical findings, excluding various inactive states.
+**Description:** Union the base condition clinical codes with active SNOMED CT clinical findings.
 
 ---
 
 ## Usage with rh-vcl
 
-All these examples can be parsed and translated using the rh-vcl library:
+The examples above can be parsed using rh-vcl. Translation is available for supported expressions; projection (`of`) remains parse-only. See [reference alignment](REFERENCE_ALIGNMENT.md).
 
 ```rust
 use rh_vcl::{parse_vcl, translate_vcl_string_to_fhir, VclTranslator};

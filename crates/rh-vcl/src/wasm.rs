@@ -160,7 +160,7 @@ pub fn translate_vcl_expression(expression: &str, options: &TranslateOptions) ->
                 Err(e) => {
                     return WasmResult::err(format!(
                         "Failed to serialize FHIR compose to JSON: {e}"
-                    ))
+                    ));
                 }
             };
             let pretty_output = format!(
