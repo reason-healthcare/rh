@@ -356,16 +356,32 @@ consumed by external runtimes without linking to compiler internals.
 
 ### Experimental Relational Algebra
 
-The named-expression pilot lowers a direct FHIR R4 Condition retrieve
-with a versioned ValueSet in Patient context to an executable relational
-plan. `cql plan --expression` shows the scan, membership filter, and
-distinct Condition/patient projection. `emit-views --expression` reads the
-scan to generate its input contract, and `emit-sql --expression` lowers
-the plan after validating the view. Both raw SQL and its Library come
-from the same emission.
+#### Typed plan for named expressions
+
+The named-expression pilot lowers the ELM for a direct FHIR R4 Condition
+retrieve with a versioned ValueSet in Patient context to a
+[`ExecutableRelationalPlan`](src/analytics/executable_plan.rs).
+`cql plan --expression` displays the plan. `emit-views --expression`
+uses the scan to generate the input ViewDefinition. `emit-sql --expression`
+validates that view and generates SQL text and its SQLQuery Library from
+the same plan.
+
+| Node or extension | Relation to relational algebra | Behavior in the typed plan |
+|---|---|---|
+| `Scan` | Base relation | Specifies the FHIR R4 Condition resource, Patient context, and typed Condition and patient keys. |
+| `Scan.coding` | FHIR projection | Expands `code.coding` with `forEachOrNull`, keeping each system and code paired with the same Condition and patient keys. |
+| `ValueSetRef` and `TerminologyRequirement` | CQL terminology binding | Resolves the ELM ValueSet reference to a library-qualified requirement. The SQLQuery Library carries its ID, canonical URL, and ValueSet version for binding to a saved expansion. |
+| `InValueSet` | CQL membership predicate | Emits `EXISTS` against `rh_valueset_members`. A row qualifies when the requirement ID, system, and code match. |
+| `SelectDistinct` | Projection with duplicate elimination | Returns each `(id, patient_id)` pair once, even when several codings for the same Condition match. |
+
+See [Terminology Snapshot Boundary](#terminology-snapshot-boundary) for how
+the versioned expansion is prepared and consumed.
+
+#### Diagnostic plan and default emission
 
 The [relational analytics plan](../../docs/cql-sql-on-fhir-relational-plan.md)
-describes the broader pipeline. The default CLI helpers use these paths:
+describes the broader pipeline. The default CLI helpers use these paths
+when no expression is selected:
 
 ```text
 ELM library
@@ -412,6 +428,8 @@ semantics:
 | `Sort` / `SortMeta` | Ordering | Marks sorting without preserving its complete keys or direction. |
 | `As` | Type annotation | Records the target type and operand plan. |
 | `Expr.kind` | CQL expression extension | Records only the expression kind, without operands, literal values, or reference bindings. |
+| `ValueSetRef` | CQL terminology reference | Labels a visited ValueSet reference in `Expr.kind`. |
+| `InValueSet` / `AnyInValueSet` | CQL terminology predicates | Label single-value and list membership tests in `Expr.kind`. |
 | `Scan.detail.dataType` | FHIR/CQL metadata extension | Preserves the ELM model type such as `{http://hl7.org/fhir}Condition`. |
 | `Scan.detail.resource` | FHIR/CQL metadata extension | Normalizes model types to resource/table names such as `Condition`. |
 | `SemiJoin.detail.relationship` | CQL query extension | Preserves the source relationship intent for `with`. |
