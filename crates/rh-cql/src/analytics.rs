@@ -6,6 +6,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod executable_plan;
+
+pub use executable_plan::{
+    executable_relational_plan, validate_executable_cql, ExecutableRelationalPlan,
+};
+
 /// Summary of an ELM library for humans and tools.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -901,18 +907,6 @@ pub fn emit_sql_query_library_with_terminology_requirements(
         views,
         &requirements,
     ));
-    let name = sql_name(&format!(
-        "{}_sql_query",
-        library_name(library).unwrap_or_else(|| "cql".to_string())
-    ));
-    let related_artifact = views
-        .iter()
-        .map(|view| RelatedArtifact {
-            r#type: "depends-on".to_string(),
-            label: view.name.clone(),
-            resource: view.url.clone(),
-        })
-        .collect();
     let parameter = parameter_summaries(library)
         .into_iter()
         .filter_map(|param| {
@@ -923,14 +917,39 @@ pub fn emit_sql_query_library_with_terminology_requirements(
             })
         })
         .collect();
+    let library_name = library_name(library);
+    package_sql_query(
+        library_name.as_deref().unwrap_or("cql"),
+        library_name.as_deref().unwrap_or("Generated CQL"),
+        views,
+        parameter,
+        sql,
+        requirements_json,
+    )
+}
+
+fn package_sql_query(
+    query_name: &str,
+    query_title: &str,
+    views: &[ViewDefinitionArtifact],
+    parameter: Vec<ParameterDefinition>,
+    sql: String,
+    requirements_json: &str,
+) -> SqlQueryGeneration {
+    let name = sql_name(&format!("{query_name}_sql_query"));
+    let related_artifact = views
+        .iter()
+        .map(|view| RelatedArtifact {
+            r#type: "depends-on".to_string(),
+            label: view.name.clone(),
+            resource: view.url.clone(),
+        })
+        .collect();
     let library = SqlQueryLibraryArtifact {
         resource_type: "Library".to_string(),
         id: name.clone(),
         name: pascal_identifier(&name),
-        title: format!(
-            "{} SQL Query",
-            library_name(library).unwrap_or_else(|| "Generated CQL".to_string())
-        ),
+        title: format!("{query_title} SQL Query"),
         status: "draft".to_string(),
         r#type: CodeableConcept {
             coding: vec![Coding {
@@ -1275,7 +1294,6 @@ fn view_definition_for_resource(
     retrieves: &[RetrieveRequirement],
     canonical_base: &str,
 ) -> ViewDefinitionArtifact {
-    let view_name = sql_name(&format!("{resource}_view"));
     let mut base_columns = vec![ViewColumn {
         path: "getResourceKey()".to_string(),
         name: "id".to_string(),
@@ -1329,6 +1347,15 @@ fn view_definition_for_resource(
         });
     }
 
+    view_definition(resource, select, canonical_base)
+}
+
+fn view_definition(
+    resource: &str,
+    select: Vec<ViewSelect>,
+    canonical_base: &str,
+) -> ViewDefinitionArtifact {
+    let view_name = sql_name(&format!("{resource}_view"));
     ViewDefinitionArtifact {
         resource_type: "https://sql-on-fhir.org/ig/StructureDefinition/ViewDefinition".to_string(),
         id: pascal_identifier(&view_name),

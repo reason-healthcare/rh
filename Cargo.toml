@@ -9,7 +9,7 @@ exclude = ["target", "docs"]
 [workspace.dependencies]
 # Serialization
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 serde_yaml = "0.9.34"
 
 # Error handling

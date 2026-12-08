@@ -17,10 +17,11 @@ use rh_cpg::fhir_to_cql::fhir_to_cql_value;
 use rh_cql::analytics::{
     data_requirements, emit_measure_runtime_manifest,
     emit_sql_query_library_with_terminology_requirements, emit_view_definitions,
-    format_data_requirements, format_dependencies, format_elm_inspection, format_lower_check,
-    format_relational_plan, inspect_elm, lower_check, relational_plan,
-    try_emit_sql_text_with_terminology_requirements, MeasureRuntimeManifest,
-    MeasureRuntimeResultDefinition, SqlQueryLibraryArtifact, ViewDefinitionArtifact,
+    executable_relational_plan, format_data_requirements, format_dependencies,
+    format_elm_inspection, format_lower_check, format_relational_plan, inspect_elm, lower_check,
+    relational_plan, try_emit_sql_text_with_terminology_requirements, validate_executable_cql,
+    ExecutableRelationalPlan, MeasureRuntimeManifest, MeasureRuntimeResultDefinition,
+    SqlQueryLibraryArtifact, ViewDefinitionArtifact,
 };
 use rh_cql::options::CompilerOption;
 use rh_cql::terminology::{extract_terminology_requirements, load_terminology_snapshot};
@@ -261,6 +262,10 @@ pub enum CqlCommands {
         #[clap(value_name = "FILE")]
         input: String,
 
+        /// Inspect the experimental SQL generation plan for this CQL definition
+        #[clap(long, value_name = "NAME")]
+        expression: Option<String>,
+
         /// Planning target label
         #[clap(long, default_value = "relational")]
         target: String,
@@ -301,6 +306,10 @@ pub enum CqlCommands {
         #[clap(value_name = "FILE")]
         input: String,
 
+        /// Generate views from the experimental relational plan for this CQL definition
+        #[clap(long, value_name = "NAME")]
+        expression: Option<String>,
+
         /// Output directory for generated ViewDefinition JSON files
         #[clap(long, value_name = "DIR")]
         out: PathBuf,
@@ -321,6 +330,10 @@ pub enum CqlCommands {
         #[clap(value_name = "FILE")]
         input: String,
 
+        /// Generate SQL from the experimental relational plan for this CQL definition
+        #[clap(long, value_name = "NAME")]
+        expression: Option<String>,
+
         /// ViewDefinition JSON file or directory. May be specified multiple times.
         /// If omitted, views are generated in memory from the CQL retrieves.
         #[clap(long, value_name = "PATH", num_args = 1)]
@@ -334,7 +347,7 @@ pub enum CqlCommands {
         #[clap(long)]
         sql_only: bool,
 
-        /// Canonical base URL for generated in-memory ViewDefinition artifacts
+        /// Canonical base URL for generated views and view validation with --expression
         #[clap(long, default_value = "https://reason.health/rh/generated/sql-on-fhir")]
         canonical_base: String,
 
@@ -518,11 +531,19 @@ pub async fn handle_command(cmd: CqlCommands, ctx: &OutputContext) -> Result<()>
         }
         CqlCommands::Plan {
             input,
+            expression,
             target,
             display_format,
             lib_path,
         } => {
-            run_plan(&input, &target, &display_format, &lib_path, ctx)?;
+            run_plan(
+                &input,
+                expression.as_deref(),
+                &target,
+                &display_format,
+                &lib_path,
+                ctx,
+            )?;
         }
         CqlCommands::LowerCheck {
             input,
@@ -534,29 +555,56 @@ pub async fn handle_command(cmd: CqlCommands, ctx: &OutputContext) -> Result<()>
         }
         CqlCommands::EmitViews {
             input,
+            expression,
             out,
             canonical_base,
             lib_path,
         } => {
-            run_emit_views(&input, &out, &canonical_base, &lib_path, ctx)?;
+            run_emit_views(
+                &input,
+                expression.as_deref(),
+                &out,
+                &canonical_base,
+                &lib_path,
+                ctx,
+            )?;
         }
         CqlCommands::EmitSql {
             input,
+            expression,
             views,
             out,
             sql_only,
             canonical_base,
             lib_path,
         } => {
-            run_emit_sql(
-                &input,
-                &views,
-                out.as_deref(),
-                sql_only,
-                &canonical_base,
-                &lib_path,
-                ctx,
-            )?;
+            if let Some(expression) = expression.as_deref() {
+                let plan = compile_executable_plan(&input, expression, &lib_path)?;
+                let views = if views.is_empty() {
+                    plan.emit_views(&canonical_base).views
+                } else {
+                    load_view_definitions(&views, true)?
+                };
+                let generation = plan
+                    .emit_sql(&views, &canonical_base)
+                    .map_err(|error| anyhow::anyhow!("SQL emission failed: {error}"))?;
+                write_emitted_sql(
+                    generation.sql,
+                    (!sql_only).then_some(generation.library),
+                    out.as_deref(),
+                    ctx,
+                )?;
+            } else {
+                run_emit_sql(
+                    &input,
+                    &views,
+                    out.as_deref(),
+                    sql_only,
+                    &canonical_base,
+                    &lib_path,
+                    ctx,
+                )?;
+            }
         }
         CqlCommands::EmitRuntime {
             input,
@@ -1155,11 +1203,19 @@ fn run_data_requirements(
 
 fn run_plan(
     input: &str,
+    expression: Option<&str>,
     target: &str,
     display_format: &str,
     lib_paths: &[PathBuf],
     ctx: &OutputContext,
 ) -> Result<()> {
+    if let Some(expression) = expression {
+        if target != "relational" {
+            bail!("The executable plan requires --target relational");
+        }
+        let plan = compile_executable_plan(input, expression, lib_paths)?;
+        return print_analysis(ctx, "cql plan", display_format, &plan, plan.pretty());
+    }
     let library = compile_library_for_analysis(input, lib_paths)?;
     let plan = relational_plan(&library, target);
     print_analysis(
@@ -1191,13 +1247,18 @@ fn run_lower_check(
 
 fn run_emit_views(
     input: &str,
+    expression: Option<&str>,
     out: &Path,
     canonical_base: &str,
     lib_paths: &[PathBuf],
     ctx: &OutputContext,
 ) -> Result<()> {
-    let library = compile_library_for_analysis(input, lib_paths)?;
-    let generation = emit_view_definitions(&library, canonical_base);
+    let generation = if let Some(expression) = expression {
+        compile_executable_plan(input, expression, lib_paths)?.emit_views(canonical_base)
+    } else {
+        let library = compile_library_for_analysis(input, lib_paths)?;
+        emit_view_definitions(&library, canonical_base)
+    };
     fs::create_dir_all(out)
         .with_context(|| format!("Failed to create output directory {}", out.display()))?;
 
@@ -1232,6 +1293,22 @@ fn run_emit_views(
     Ok(())
 }
 
+fn compile_executable_plan(
+    input: &str,
+    expression: &str,
+    lib_paths: &[PathBuf],
+) -> Result<ExecutableRelationalPlan> {
+    let source = read_source(input)?;
+    validate_executable_cql(&source, expression)
+        .map_err(|error| anyhow::anyhow!("Relational lowering failed: {error}"))?;
+    let library = compile_library_for_analysis_source(&source, input, lib_paths)?;
+    let (library_provider, _) = build_library_provider(input, lib_paths);
+    let terminology = extract_terminology_requirements(&source, &library_provider)
+        .map_err(|error| anyhow::anyhow!("Failed to extract terminology requirements: {error}"))?;
+    executable_relational_plan(&library, expression, &terminology)
+        .map_err(|error| anyhow::anyhow!("Relational lowering failed: {error}"))
+}
+
 fn run_emit_sql(
     input: &str,
     view_paths: &[PathBuf],
@@ -1246,7 +1323,7 @@ fn run_emit_sql(
     let views = if view_paths.is_empty() {
         emit_view_definitions(&library, canonical_base).views
     } else {
-        load_view_definitions(view_paths)?
+        load_view_definitions(view_paths, false)?
     };
     let (library_provider, _) = build_library_provider(input, lib_paths);
     let terminology_requirements = extract_terminology_requirements(&cql_source, &library_provider)
@@ -1259,22 +1336,7 @@ fn run_emit_sql(
             &terminology_requirements,
         )
         .map_err(|error| anyhow::anyhow!("SQL emission failed: {error}"))?;
-        if let Some(path) = out {
-            write_output_file(path, &sql)?;
-        }
-        let result = EmitSqlOutput {
-            sql: sql.clone(),
-            library: None,
-            output: out.map(|path| path.display().to_string()),
-        };
-        if ctx.is_json() {
-            print_envelope(ctx, &Envelope::ok(result, "cql emit-sql"))?;
-        } else if out.is_none() {
-            print!("{sql}");
-        } else if let Some(path) = out {
-            println!("Wrote SQL to {}", path.display());
-        }
-        return Ok(());
+        return write_emitted_sql(sql, None, out, ctx);
     }
 
     let terminology_requirements_json = serde_json::to_string(&terminology_requirements)?;
@@ -1286,22 +1348,41 @@ fn run_emit_sql(
         canonical_base,
         &terminology_requirements_json,
     );
-    let json = serde_json::to_string_pretty(&generation.library)?;
+    write_emitted_sql(generation.sql, Some(generation.library), out, ctx)
+}
+
+fn write_emitted_sql(
+    sql: String,
+    library: Option<SqlQueryLibraryArtifact>,
+    out: Option<&Path>,
+    ctx: &OutputContext,
+) -> Result<()> {
+    let json = library
+        .as_ref()
+        .map(serde_json::to_string_pretty)
+        .transpose()?;
     if let Some(path) = out {
-        write_output_file(path, &json)?;
+        write_output_file(path, json.as_deref().unwrap_or(&sql))?;
     }
 
     let result = EmitSqlOutput {
-        sql: generation.sql,
-        library: Some(generation.library),
+        sql,
+        library,
         output: out.map(|path| path.display().to_string()),
     };
     if ctx.is_json() {
         print_envelope(ctx, &Envelope::ok(result, "cql emit-sql"))?;
-    } else if out.is_none() {
-        println!("{json}");
     } else if let Some(path) = out {
-        println!("Wrote SQLQuery Library to {}", path.display());
+        let artifact = if json.is_some() {
+            "SQLQuery Library"
+        } else {
+            "SQL"
+        };
+        println!("Wrote {artifact} to {}", path.display());
+    } else if let Some(json) = json {
+        println!("{json}");
+    } else {
+        print!("{}", result.sql);
     }
 
     Ok(())
@@ -1348,7 +1429,10 @@ fn run_emit_runtime(
     Ok(())
 }
 
-fn load_view_definitions(paths: &[PathBuf]) -> Result<Vec<ViewDefinitionArtifact>> {
+fn load_view_definitions(
+    paths: &[PathBuf],
+    validate_shape: bool,
+) -> Result<Vec<ViewDefinitionArtifact>> {
     let files = collect_view_definition_files(paths)?;
     let mut views = Vec::new();
     for file in files {
@@ -1356,6 +1440,16 @@ fn load_view_definitions(paths: &[PathBuf]) -> Result<Vec<ViewDefinitionArtifact
             .with_context(|| format!("Failed to read ViewDefinition {}", file.display()))?;
         let view = serde_json::from_str::<ViewDefinitionArtifact>(&contents)
             .with_context(|| format!("Failed to parse ViewDefinition {}", file.display()))?;
+        if validate_shape {
+            let mut supplied = serde_json::from_str(&contents)?;
+            normalize_optional_view_fields(&mut supplied);
+            if serde_json::to_value(&view)? != supplied {
+                bail!(
+                    "ViewDefinition {} contains a shape the executable plan cannot validate",
+                    file.display()
+                );
+            }
+        }
         views.push(view);
     }
 
@@ -1363,6 +1457,23 @@ fn load_view_definitions(paths: &[PathBuf]) -> Result<Vec<ViewDefinitionArtifact
         bail!("No ViewDefinition JSON files were found");
     }
     Ok(views)
+}
+
+fn normalize_optional_view_fields(view: &mut serde_json::Value) {
+    use serde_json::Value;
+
+    let Some(selects) = view.get_mut("select").and_then(Value::as_array_mut) else {
+        return;
+    };
+    // Keep unrecognized fields for the round-trip comparison.
+    for select in selects.iter_mut().filter_map(Value::as_object_mut) {
+        select.retain(|key, value| key != "forEachOrNull" || !value.is_null());
+        if let Some(columns) = select.get_mut("column").and_then(Value::as_array_mut) {
+            for column in columns.iter_mut().filter_map(Value::as_object_mut) {
+                column.retain(|key, value| key != "type" || !value.is_null());
+            }
+        }
+    }
 }
 
 fn collect_view_definition_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {

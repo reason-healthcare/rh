@@ -201,7 +201,7 @@ readme = "README.md"
 
 [dependencies]
 serde = {{ version = "1.0.229", features = ["derive"] }}
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 phf = {{ version = "0.14.0", features = ["macros"] }}
 once_cell = "1.21.4"
 rh-foundation = {{ path = "{rh_foundation_path}", version = "{rh_foundation_version}" }}
@@ -919,7 +919,7 @@ edition = "2021"
 
 [dependencies]
 serde = {{ version = "1.0.229", features = ["derive"] }}
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 "#
         );
 
